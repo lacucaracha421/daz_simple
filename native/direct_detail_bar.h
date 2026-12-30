@@ -6,13 +6,17 @@ namespace direct {
 
 enum class DetailAction {
     None, Surface, Hand, Left, Right, Thumb, Index, Middle, Ring, Pinky,
-    Curl, Spread, Fine, Mirror, Reset, Eyes, Camera, Forward, Pad
+    Curl, Spread, Fine, Mirror, Reset, Eyes, Camera, Forward, Pad,
+    Physics, Contact, Simulate, Clear
 };
 
 struct DetailHud {
     using A=DetailAction;
     A hot=A::None,pressed=A::None;
-    bool handOpen=false,eyesOpen=false,preferHand=true;
+    bool handOpen=false,eyesOpen=false,physicsOpen=false;
+    A preferred=A::Hand;
+    bool contact=false,busy=false;
+    QString simulation;
     int side=0,digit=1;
     std::array<bool,2> hands{};
     std::array<bool,5> digits{};
@@ -36,22 +40,41 @@ struct DetailHud {
 // On a short viewport the last section requested gets the available space.
 class DetailBar {
     using A=DetailAction;
-    QRectF hand,eyes;
-    std::array<QRectF,int(A::Pad)+1> items{};
+    QRectF hand,eyes,physics;
+    std::array<QRectF,int(A::Clear)+1> items{};
     QRectF &area(A a) { return items[int(a)]; }
     QRectF area(A a) const { return items[int(a)]; }
     QRectF track(A a) const { return area(a).adjusted(48,0,-44,0); }
     QRectF field() const { return area(A::Pad).adjusted(12,9,-12,-9); }
 public:
-    DetailBar(QSize size,QRectF studio,const DetailHud &d) {
+    DetailBar(QSize size,QRectF studio,const DetailHud &d,bool actor) {
         const qreal bottom=size.height()-4;
         qreal x=studio.left(),w=studio.width(),y=studio.bottom()+6;
-        if (studio.isEmpty() || y+70>bottom) return;
-        const qreal room=bottom-y-70;
-        const bool showHand=d.handOpen && room>=154;
-        const bool showEyes=d.eyesOpen && room>=104;
-        const bool both=room>=258;
-        hand={x,y,w,showHand && (!showEyes || both || d.preferHand)?186.:32.};
+        if (studio.isEmpty() || y+32>bottom) return;
+        const bool pose=actor && y+70<=bottom;
+        const bool showPhysics=!pose || y+108<=bottom;
+        qreal room=bottom-y-(pose?70:0)-(showPhysics?(pose?38:32):0);
+        bool fingers=false,gaze=false,simulation=false;
+        auto reserve=[&](A a) {
+            if (a==A::Hand && pose && d.handOpen && room>=154) { fingers=true; room-=154; }
+            if (a==A::Eyes && pose && d.eyesOpen && room>=104) { gaze=true; room-=104; }
+            if (a==A::Physics && showPhysics && d.physicsOpen && room>=60) { simulation=true; room-=60; }
+        };
+        reserve(d.preferred);
+        for (auto a:{A::Hand,A::Eyes,A::Physics}) if (a!=d.preferred) reserve(a);
+        // Simulate is scene-wide. Keep it accessible with a prop selected.
+        if (showPhysics) {
+            const qreal top=y+(pose?76:0)+(fingers?154:0)+(gaze?104:0);
+            physics={x,top,w,simulation?92.:32.};
+            area(A::Physics)={x,top,w-103,32};
+            area(A::Contact)={x+w-103,top,103,32};
+            if (simulation) {
+                area(A::Simulate)={x+6,top+34,w/2-7,29};
+                area(A::Clear)={x+w/2+1,top+34,w/2-7,29};
+            }
+        }
+        if (!pose) return;
+        hand={x,y,w,fingers?186.:32.};
         area(A::Hand)={x,y,w-112,32};
         area(A::Left)={x+w-112,y+3,53,26};
         area(A::Right)={x+w-59,y+3,53,26};
@@ -63,7 +86,7 @@ public:
             area(A::Reset)={x+w-92,y+151,86,29};
         }
         y=hand.bottom()+6;
-        eyes={x,y,w,showEyes && (!showHand || both || !d.preferHand)?136.:32.};
+        eyes={x,y,w,gaze?136.:32.};
         area(A::Eyes)={x,y,w-142,32};
         area(A::Camera)={x+w-142,y+3,86,26};
         area(A::Forward)={x+w-53,y+3,47,26};
@@ -71,9 +94,10 @@ public:
     }
     bool handExpanded() const { return hand.height()>32; }
     bool eyesExpanded() const { return eyes.height()>32; }
+    bool physicsExpanded() const { return physics.height()>32; }
     A hit(QPointF pt) const {
-        if (!hand.contains(pt) && !eyes.contains(pt)) return A::None;
-        for (int i=int(A::Hand);i<=int(A::Pad);++i) {
+        if (!hand.contains(pt) && !eyes.contains(pt) && !physics.contains(pt)) return A::None;
+        for (int i=int(A::Hand);i<=int(A::Clear);++i) {
             const auto a=A(i);
             if (!items[i].contains(pt)) continue;
             if (a>=A::Curl && a<=A::Fine && !track(a).adjusted(-6,0,6,0).contains(pt))
@@ -92,12 +116,10 @@ public:
         return {std::clamp((pt.x()-bar.left())/bar.width(),0.,1.),0};
     }
     void paint(QPainter &p,const DetailHud &d) const {
-        if (hand.isEmpty()) return;
+        if (hand.isEmpty() && physics.isEmpty()) return;
         using namespace detail;
         p.save();
         p.setRenderHints(QPainter::Antialiasing|QPainter::TextAntialiasing);
-        box(p,hand);
-        box(p,eyes);
         const auto ink=d.side?rightSide():leftSide();
         const QColor well(9,14,20,160),tile(44,56,68);
         auto fill=[&](QRectF r,QColor color) {
@@ -130,6 +152,27 @@ public:
             p.drawText(r,Qt::AlignCenter,title);
             p.setOpacity(1);
         };
+        if (!physics.isEmpty()) {
+            box(p,physics);
+            header(A::Physics,QStringLiteral("물리 · 접촉"),physicsExpanded());
+            const auto toggle=area(A::Contact);
+            if (d.hot==A::Contact) fill(toggle.adjusted(2,2,-2,-2),tile);
+            label(p,toggle.adjusted(9,0,-34,0),QStringLiteral("표면 접촉"),d.contact?leftSide():muted(),d.contact);
+            const auto c=QPointF(toggle.right()-21,toggle.center().y());
+            p.setPen(Qt::NoPen);
+            p.setBrush(d.contact?leftSide():QColor(88,102,117));
+            p.drawRoundedRect(QRectF(c.x()-11,c.y()-6,22,12),6,6);
+            p.setBrush(d.contact?surface():text());
+            p.drawEllipse(c+QPointF(d.contact?5:-5,0),4,4);
+            if (physicsExpanded()) {
+                button(A::Simulate,QStringLiteral("시뮬레이션 실행"),false,true);
+                button(A::Clear,physics.width()>=232?QStringLiteral("시뮬레이션 초기화"):QStringLiteral("초기화"),false,true);
+                label(p,physics.adjusted(10,65,-8,-4),d.simulation,d.busy?leftSide():muted());
+            }
+        }
+        if (hand.isEmpty()) { p.restore(); return; }
+        box(p,hand);
+        box(p,eyes);
         header(A::Hand,QStringLiteral("손가락"),handExpanded());
         fill(area(A::Left).united(area(A::Right)),well);
         button(A::Left,QStringLiteral("왼손"),!d.side);

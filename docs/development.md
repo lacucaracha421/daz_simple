@@ -28,7 +28,9 @@ Windows의 PowerShell 7에서 `V:\tools\daz-quick`을 작업 폴더로 사용한
 | 마우스 입력과 되돌리기 | [direct.cpp](../native/direct.cpp), [direct.def](../native/direct.def) |
 | 뷰포트 클릭 판정, 카메라 회전·이동·확대 | [direct_camera.h](../native/direct_camera.h), [direct.cpp](../native/direct.cpp) |
 | 스튜디오 막대와 입력 | [direct_studio_bar.h](../native/direct_studio_bar.h), [direct.cpp](../native/direct.cpp) |
-| 손가락·시선 막대와 드래그 | [direct_detail_bar.h](../native/direct_detail_bar.h), [direct.cpp](../native/direct.cpp) |
+| 손가락·시선·물리 막대와 입력 | [direct_detail_bar.h](../native/direct_detail_bar.h), [direct.cpp](../native/direct.cpp) |
+| 드래그 중 소품 윗면 탐색과 접촉 보정 | [direct_surfaces.h](../native/direct_surfaces.h), [direct_snap.h](../native/direct_snap.h) |
+| dForce 대상 판별과 실행, Iray와 공유하는 임시 설정 | [direct_dforce.h](../native/direct_dforce.h), [direct_settings.h](../native/direct_settings.h) |
 | 손가락별 굽힘·벌림과 복사 | [direct_fingers.h](../native/direct_fingers.h), [direct_hand.h](../native/direct_hand.h) |
 | 눈 관절 연결과 카메라 보기 | [direct_rig.h](../native/direct_rig.h), [direct_gaze.h](../native/direct_gaze.h), [direct_motion.h](../native/direct_motion.h) |
 | 뷰포트 모드, 조명과 배경 | [direct_studio.h](../native/direct_studio.h) |
@@ -142,6 +144,14 @@ Start-Process -FilePath (Join-Path $homeDir 'DAZStudio.exe') -WorkingDirectory $
 | 종료 처리 | 간편 화면에서 패널만 닫기 | 일반 레이아웃이 돌아오고 DAZ 창과 장면이 남는다. |
 
 영향을 받는 행만 확인한다. 저장 검사는 실험 폴더의 최근 파일을 갱신한다. 재사용할 값은 미리 보관한다. 기록에는 검사한 DLL의 해시, 인스턴스, 조작 결과와 미확인 범위를 남긴다.
+
+### 표면 접촉과 dForce 검증
+
+1. 타샤만 있는 실험 장면에서 **물리 · 접촉**을 펼친다. **시뮬레이션 실행**을 눌러 **dForce 대상 없음**이 표시되고 실행 취소 기록이 그대로인지 확인한다. 정적 충돌체만 추가해도 대상 수는 늘지 않아야 한다.
+2. 높이를 아는 탁자 위로 손목을 들어 `H`로 손을 편다. **표면 접촉**을 끄고 상판 아래로 끈 뒤 되돌린다. 같은 위치에서 켜고 다시 내려 옆으로 끈다. 상판 범위 안에 있는 변형된 손 정점과 실제 윗면의 최소 높이 차를 비교한다. 발목은 바닥과 계단에서 반복한다. `Ctrl`을 누른 구간의 이동량과 `Esc`, `Ctrl+Z`, `Ctrl+Y` 전후의 뼈 변환값도 확인한다.
+3. **전체**로 인물을 내린 뒤 양발을 고정한다. **골반**으로 바꿔 아래로 끌면서 휠로 좌판 쪽으로 옮긴다. 좌판과 등받이가 같은 소품에서도 좌판에 닿는지, 옆으로 밀 때 모서리를 뚫거나 발이 움직이지 않는지 검사한다.
+4. 촘촘히 나눈 천의 일부가 탁자 밖으로 나오게 놓는다. DAZ의 `DzAddDForceModifierDynamicSurfaceAction`으로 동적 표면을 추가한다. 첫 실행에서 DAZ가 장치용 커널 준비를 요청하면 준비가 끝난 뒤 결과를 확인한다. **시뮬레이션 실행** 전후로 천의 전체 정점을 읽어 상판 위 간격과 가장자리의 처짐을 측정한다.
+5. **시뮬레이션 초기화** 뒤 모든 정점을 계산 전과 대조한다. 두 명령 전후로 현재 시각, 활성 엔진, 설정값과 키 수, 인물과 뼈의 변환값, 실행 취소와 다시 실행 기록이 같은지 확인한다. 다시 실행할 항목을 미리 남겨 두고 실제로 복원되는지도 검사한다.
 
 ### 손가락과 시선 검증
 

@@ -40,7 +40,8 @@ struct Hud {
     bool figure = false;
     bool hasHip = false;
     unsigned pins = 0x0c;
-    QString message, readout;
+    QString message, readout, contact;
+    QPointF contactPoint;
     std::array<QPointF,3> axes{};
     bool showAxes=false;
 };
@@ -291,6 +292,7 @@ inline void info(QPainter &p,const QSize &size,const QRectF &toggle,const Hud &h
     else if (hud.markers.isEmpty()) hint=QStringLiteral("화면 안에 조작점 없음");
     else if (hud.dragging>=0) {
         title+=QStringLiteral(" · ")+(isHip(id)&&hud.figure?QStringLiteral("인물 전체"):name(id));
+        if (!hud.contact.isEmpty()) title+=QStringLiteral(" · ")+hud.contact;
         if (hud.fine) title+=QStringLiteral(" · 미세 조절");
         if (hud.shaping) hint=QStringLiteral("상하 손가락 굽힘 · 좌우 벌리기");
         else if (hud.rotating && id<8 && !isEndpoint(id))
@@ -393,6 +395,17 @@ inline void paint(QPainter &p, QSize size, const Hud &hud) {
         // Handles go above the information box so they stay visible and grabbable.
         detail::info(p, size, toggleArea, hud);
         if (!hud.actor.isEmpty()) {
+            if (hud.dragging>=0 && !hud.contact.isEmpty()) {
+                const QPointF c=hud.contactPoint;
+                p.save();
+                p.setPen(QPen(QColor(9,14,20,200),4,Qt::SolidLine,Qt::RoundCap));
+                p.drawLine(c-QPointF(10,0),c+QPointF(10,0));
+                p.setPen(QPen(detail::leftSide(),2,Qt::SolidLine,Qt::RoundCap));
+                p.drawLine(c-QPointF(10,0),c+QPointF(10,0));
+                p.setBrush(detail::leftSide());
+                p.drawEllipse(c,2,2);
+                p.restore();
+            }
             const int activeId = hud.dragging >= 0 ? hud.dragging : hud.hovered;
             const Marker *active = nullptr;
             for (const Marker &m : hud.markers) {

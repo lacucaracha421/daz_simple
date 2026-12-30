@@ -13,9 +13,11 @@
 #include "direct_body.h"
 #include "direct_pelvis.h"
 #include "direct_contact.h"
+#include "direct_snap.h"
 #include "direct_camera.h"
 #include "direct_studio_bar.h"
 #include "direct_detail_bar.h"
+#include "direct_dforce.h"
 #include "direct_gaze.h"
 #include <QMenu>
 #include <QApplication>
@@ -37,8 +39,8 @@ public:
     StudioHud bar;
     DetailHud details;
     DetailBar detailBar() const {
-        return DetailBar(size(),hud.enabled && !hud.actor.isEmpty()?
-                         StudioBar(size(),hud,bar).bounds():QRectF{},details);
+        return DetailBar(size(),hud.enabled?StudioBar(size(),hud,bar).bounds():QRectF{},
+                         details,!hud.actor.isEmpty());
     }
     explicit Overlay(QWidget *owner) : QWidget(owner, Qt::Tool | Qt::FramelessWindowHint |
         Qt::WindowDoesNotAcceptFocus | Qt::WindowTransparentForInput | Qt::NoDropShadowWindowHint) {
@@ -71,12 +73,16 @@ class Controls : public QObject {
     CameraNavigation navigation;
     Studio studio;
     QTimer studioNotice;
+    QElapsedTimer physicsCheck;
+    QTimer physicsNotice;
+    QString targetSummary;
     QElapsedTimer elapsed;
     int elapsedSecond=-1;
     Solver solver;
     UpperBody body;
     PinnedPose pinned;
     FigureMove figure;
+    std::unique_ptr<SurfaceSnap> snap;
     ShoulderFollow shoulder;
     EndTurn endTurn;
     HandShape shape;
@@ -104,11 +110,13 @@ class Controls : public QObject {
         if (layer) layer->details.pressed=D::None;
         if (drag < 0 && !DetailHud::continuous(edit)) return;
         drag = -1;
+        snap.reset();
         if (layer) {
             layer->hud.dragging = layer->hud.hovered = -1;
             layer->hud.rotating = layer->hud.showAxes = layer->hud.shaping = false;
             layer->hud.fine=false;
             layer->hud.readout.clear();
+            layer->hud.contact.clear();
             layer->hud.limited = false;
             layer->update();
         }
@@ -205,8 +213,22 @@ class Controls : public QObject {
         }
     }
     void syncDetails() {
-        if (!rig.actor || !layer->hud.enabled || layer->hud.actor.isEmpty()) return;
+        if (!layer->hud.enabled) return;
         auto &d=layer->details;
+        if (d.physicsOpen && drag<0 && !detailDrag()
+            && (!physicsCheck.isValid() || physicsCheck.elapsed()>=750)) {
+            const auto summary=dforce::Targets().summary();
+            if (summary!=targetSummary) {
+                targetSummary=summary;
+                physicsNotice.stop();
+            }
+            if (!physicsNotice.isActive() && d.simulation!=summary) {
+                d.simulation=summary;
+                layer->update();
+            }
+            physicsCheck.start();
+        }
+        if (!rig.actor || layer->hud.actor.isEmpty()) return;
         bool repaint=false;
         auto set=[&](auto &dst,auto value) {
             if (dst!=value) { dst=value; repaint=true; }
@@ -247,7 +269,7 @@ class Controls : public QObject {
         if (repaint) layer->update();
     }
     void refresh() {
-        if (!layer || changing) return;
+        if (!layer || changing || layer->details.busy) return;
         if (layer->bar.rendering) {
             // The render manager may have a modal progress window. Leave the
             // non-activating HUD visible, without enabling any posing inputs.
@@ -389,24 +411,56 @@ class Controls : public QObject {
         refresh();
         layer->update();
     }
-    bool canEditDetails() const {
-        return available() && !dirty && view && layer->hud.enabled && rig.actor &&
-               rig.actor->isVisibleInViewport() && dzApp->getRenderMgr() && !dzApp->getRenderMgr()->isRendering();
+    bool canEditDetails(D a) const {
+        auto *sim=dzApp->getSimulationMgr();
+        return available() && !dirty && view && layer->hud.enabled && !layer->details.busy
+            && (a>=D::Physics || (rig.actor && rig.actor->isVisibleInViewport()))
+            && dzApp->getRenderMgr() && !dzApp->getRenderMgr()->isRendering()
+            && (!sim || !sim->isSimulating());
+    }
+    void simulate(bool clear) {
+        if (!layer) return;
+        auto &d=layer->details;
+        auto *mgr=dzApp->getRenderMgr();
+        d.simulation=available() && mgr && !mgr->isRendering()?dforce::run(clear):QStringLiteral("DAZ 작업 상태 확인");
+        d.busy=false;
+        log(d.simulation);
+        physicsNotice.start(5500);
+        refresh();
+        layer->update();
     }
     void detailCommand(D a) {
         auto &d=layer->details;
-        if (!canEditDetails() || !d.enabled(a)) return;
+        if (!canEditDetails(a) || !d.enabled(a)) return;
         const auto bar=layer->detailBar();
-        if (a==D::Hand || a==D::Eyes) {
-            d.preferHand=a==D::Hand;
-            if (d.preferHand) d.handOpen=!bar.handExpanded();
-            else d.eyesOpen=!bar.eyesExpanded();
+        if (a==D::Hand || a==D::Eyes || a==D::Physics) {
+            d.preferred=a;
+            if (a==D::Hand) d.handOpen=!bar.handExpanded();
+            if (a==D::Eyes) d.eyesOpen=!bar.eyesExpanded();
+            if (a==D::Physics) {
+                d.physicsOpen=!bar.physicsExpanded();
+                physicsCheck.invalidate();
+            }
             const auto next=layer->detailBar();
-            if (d.preferHand?d.handOpen && !next.handExpanded():d.eyesOpen && !next.eyesExpanded())
+            if ((a==D::Hand && d.handOpen && !next.handExpanded())
+                || (a==D::Eyes && d.eyesOpen && !next.eyesExpanded())
+                || (a==D::Physics && d.physicsOpen && !next.physicsExpanded()))
                 tell(QStringLiteral("스튜디오 접기 또는 뷰포트 확대"));
+        } else if (a==D::Contact) {
+            d.contact=!d.contact;
+            tell(d.contact?QStringLiteral("표면 접촉 켬 · 바닥과 소품"):QStringLiteral("표면 접촉 끔"));
+        } else if (a==D::Simulate || a==D::Clear) {
+            physicsNotice.stop();
+            d.busy=true;
+            d.simulation=a==D::Clear?QStringLiteral("시뮬레이션 초기화 중"):QStringLiteral("dForce · 현재 프레임 계산 중");
+            layer->update();
+            // Leave the mouse event before DAZ enters its modal progress loop.
+            QTimer::singleShot(0,this,[this,a]{ simulate(a==D::Clear); });
+            return;
         } else if (a==D::Left || a==D::Right) {
             d.side=int(a)-int(D::Left);
-            d.preferHand=d.handOpen=true;
+            d.preferred=D::Hand;
+            d.handOpen=true;
         } else if (a>=D::Thumb && a<=D::Pinky) d.digit=int(a)-int(D::Thumb);
         else if (a==D::Mirror || a==D::Reset || a==D::Camera || a==D::Forward) {
             QScopedValueRollback<bool> guard(changing,true);
@@ -437,7 +491,7 @@ class Controls : public QObject {
     void moveDetail(QPointF local) {
         auto &d=layer->details;
         const auto a=d.pressed;
-        if (!canEditDetails() || !d.enabled(a)) { finish(false); return; }
+        if (!canEditDetails(a) || !d.enabled(a)) { finish(false); return; }
         if (undo && local==last) return;
         last=local;
         const auto value=layer->detailBar().input(a,local);
@@ -558,6 +612,14 @@ class Controls : public QObject {
             reach=(mid-root).length()+(tip-mid).length();
             if (id<2 && !turning && !fingers) shoulder.begin(c,reach);
         }
+        if (layer->details.contact && !turning && !fingers && (id<4 || id==PinnedPose::Handle)) {
+            snap=std::make_unique<SurfaceSnap>();
+            if (!snap->begin(rig,id,whole,hud.pins)) {
+                snap.reset();
+                tell(QStringLiteral("접촉 메시 확인 · 표면 접촉 끄기"));
+                return true;
+            }
+        }
         last=local;
         travel={};
         depth=wheelAngle=0;
@@ -613,12 +675,38 @@ class Controls : public QObject {
         } else wheelAngle=std::clamp(wheelAngle+ticks*4.f,-360.f,360.f);
         changing=true;
         if (!undo) undo=std::make_unique<DzUndoStackHold>();
+        auto apply=[&](QVector3D point) {
+            if (whole) return turning?figure.rotate(frozen.turn(offset,wheelAngle)):figure.translate(point);
+            if (drag==PinnedPose::Handle || drag==UpperBody::Torso)
+                return pinned.apply(point,offset,wheelAngle);
+            if (drag==UpperBody::Head) return body.apply(offset,wheelAngle);
+            return moveLimb(point,offset);
+        };
         bool reached;
-        if (whole) reached=turning?figure.rotate(frozen.turn(offset,wheelAngle)):figure.translate(target);
-        else if (drag==PinnedPose::Handle || drag==UpperBody::Torso)
-            reached=pinned.apply(target,offset,wheelAngle);
-        else if (drag==UpperBody::Head) reached=body.apply(offset,wheelAngle);
-        else reached=moveLimb(target,offset);
+        if (snap) {
+            hud.contact.clear();
+            // Updating the scene may invalidate this gesture (e.g. the
+            // current frame changed). Keep its transient cache alive locally.
+            auto active=std::move(snap);
+            const bool valid=active->move(target,[&](QVector3D point,bool &result) {
+                result=apply(point);
+                dzScene->update();
+                return drag>=0 && validDrag();
+            },reached);
+            if (drag<0) { changing=false; return; }
+            snap=std::move(active);
+            if (!valid) {
+                finish(false);
+                changing=false;
+                tell(QStringLiteral("접촉 메시 변경 · 조작 취소"));
+                return;
+            }
+            if (snap->snapped && frozen.project(snap->contact.point,hud.contactPoint))
+                hud.contact=snap->contact.prop?QStringLiteral("소품 접촉"):QStringLiteral("바닥 접촉");
+        } else {
+            reached=apply(target);
+            dzScene->update();
+        }
         hud.limited=!reached;
         if (translating) {
             auto node=drag<4?rig.limbs[drag].tip:rig.hip;
@@ -634,7 +722,6 @@ class Controls : public QObject {
             hud.readout=QStringLiteral("상하 %1° · 좌우 %2° · 휠 %3°")
                 .arg(offset.y()*gain,0,'f',1).arg(offset.x()*gain,0,'f',1).arg(wheelAngle,0,'f',1);
         }
-        dzScene->update();
         markers();
         layer->update();
         changing=false;
@@ -651,7 +738,7 @@ class Controls : public QObject {
         return false;
     }
     bool eventFilter(QObject *watched,QEvent *e) override {
-        if (!layer || changing || layer->bar.rendering) return false;
+        if (!layer || changing || layer->bar.rendering || layer->details.busy) return false;
         auto type=e->type();
         auto &bar=layer->bar;
         if (type==QEvent::ApplicationDeactivate || (type==QEvent::Hide && watched==view)) {
@@ -665,7 +752,7 @@ class Controls : public QObject {
             }
             if (type==QEvent::KeyPress || type==QEvent::ShortcutOverride) {
                 auto key=static_cast<QKeyEvent*>(e);
-                if (detailDrag() && key->modifiers().testFlag(Qt::ControlModifier) &&
+                if ((drag>=0 || detailDrag()) && key->modifiers().testFlag(Qt::ControlModifier) &&
                     (key->key()==Qt::Key_Z || key->key()==Qt::Key_Y)) {
                     e->accept();
                     return true;
@@ -792,7 +879,7 @@ class Controls : public QObject {
                 d.pressed=D::None;
                 if (detail==pressed) detailCommand(detail);
             } else if (type==QEvent::MouseButtonPress && mouse->button()==Qt::LeftButton
-                       && canEditDetails()) {
+                       && canEditDetails(detail)) {
                 d.pressed=d.enabled(detail)?detail:D::Surface;
                 if (detailDrag()) {
                     hud.message.clear();
@@ -861,6 +948,7 @@ class Controls : public QObject {
     }
 public:
     explicit Controls(DzMainWindow *host) : main(host), layer(new Overlay(host)) {
+        physicsNotice.setSingleShot(true);
         studioNotice.setSingleShot(true);
         connect(&studioNotice,&QTimer::timeout,this,[this]{
             if (layer && layer->details.pressed!=D::None) { studioNotice.start(500); return; }
@@ -868,6 +956,8 @@ public:
         });
         connect(dzScene,&DzScene::sceneClearStarting,this,[this]{
             studio.forget();
+            physicsNotice.stop();
+            physicsCheck.invalidate();
             if (layer) layer->bar.status.clear();
         });
         notice.setSingleShot(true);
@@ -923,5 +1013,5 @@ public:
 using DirectPosePlugin = direct::Plugin;
 DZ_CUSTOM_PLUGIN_DEFINITION(DirectPosePlugin);
 DZ_PLUGIN_AUTHOR("DAZ Quick");
-DZ_PLUGIN_VERSION(2,6,0,0);
-DZ_PLUGIN_DESCRIPTION(QStringLiteral("Pose figures, fingers and eyes, navigate the camera, light the scene and render PNGs with NVIDIA Iray."));
+DZ_PLUGIN_VERSION(2,7,0,0);
+DZ_PLUGIN_DESCRIPTION(QStringLiteral("Pose figures, fingers and eyes, snap to surfaces, simulate with dForce, navigate the camera and render PNGs with NVIDIA Iray."));

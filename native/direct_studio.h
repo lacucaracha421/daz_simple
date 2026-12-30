@@ -39,7 +39,7 @@ class Studio {
     std::vector<QPointer<DzSpotLight>> lights;
     QPointer<DzNode> addedEnvironment;
     DzTSharedPointer<DzBackdrop> original,backdrop;
-    IrayOverrides environment;
+    NumericOverrides environment;
 
     struct Lamp {
         const char *role;

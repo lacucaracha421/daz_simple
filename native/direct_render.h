@@ -4,7 +4,7 @@
 #include "dzrendermgr.h"
 #include "dzrenderoptions.h"
 #include "dzundostack.h"
-#include "dznumericproperty.h"
+#include "direct_settings.h"
 #include "dzelement.h"
 #include <QDateTime>
 #include <QDir>
@@ -13,44 +13,8 @@
 #include <QPointer>
 #include <QSize>
 #include <QTemporaryDir>
-#include <cmath>
-#include <vector>
 
 namespace direct {
-
-// Iray's options live on the renderer, even when the output options are a copy.
-// Keep only the properties we wrote. Don't replace intervening edits or turn an
-// untouched default into a permanent key when the override ends.
-class IrayOverrides {
-    struct Change {
-        QPointer<DzNumericProperty> property;
-        double before, applied;
-        bool hadKey;
-    };
-    std::vector<Change> changes;
-public:
-    bool set(DzElement *owner,const QString &name,double value) {
-        auto *p=owner?qobject_cast<DzNumericProperty*>(owner->findProperty(name)):nullptr;
-        if (!p) return false;
-        const double previous=p->getDoubleValue();
-        if (std::abs(previous-value)<1.e-6) return true;
-        if (p->isLocked() || p->hasControllers() || p->canAnimate()) return false;
-        const bool hadKey=p->hasKeys();
-        p->setDoubleValue(value);
-        changes.push_back({p,previous,p->getDoubleValue(),hadKey});
-        return std::abs(changes.back().applied-value)<1.e-5;
-    }
-    void restore() {
-        for (auto it=changes.rbegin();it!=changes.rend();++it) {
-            auto *p=it->property.data();
-            if (!p || p->getDoubleValue()!=it->applied) continue;
-            if (!it->hadKey && p->getNumKeys()==1) p->deleteKeys(0,0);
-            if (p->getDoubleValue()!=it->before) p->setDoubleValue(it->before);
-        }
-        changes.clear();
-    }
-    void forget() { changes.clear(); }
-};
 
 inline QSize outputSize(DzRenderMgr *mgr,QSize viewport,bool high) {
     auto *opt=mgr?mgr->getRenderOptions():nullptr;
@@ -64,7 +28,7 @@ inline QSize outputSize(DzRenderMgr *mgr,QSize viewport,bool high) {
 class IrayRender {
     DzRenderMgr *manager;
     QPointer<DzRenderer> previous;
-    IrayOverrides options;
+    NumericOverrides options;
 
     bool configure(DzElement *holder,bool high) {
         return options.set(holder,"Render Mode",0) // Photoreal

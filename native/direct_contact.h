@@ -5,8 +5,8 @@
 
 namespace direct {
 
-// Explicit, one-shot surface tools. No continuous ground constraint, scene
-// edits, hidden targets, or assumptions about the figure's stature.
+// Explicit, one-shot surface tools. The optional drag constraint reuses
+// the same skin regions without changing what the G shortcut does.
 inline bool groundFigure(const Rig &rig) {
     auto actor=rig.actor.data();
     if (!canMove(actor) || actor->getFollowTarget()) return false;
@@ -22,6 +22,17 @@ inline bool groundFigure(const Rig &rig) {
     return std::isfinite(floor) && moveTo(actor,position(actor->getWSPos())-QVector3D(0,floor,0));
 }
 
+inline void includeBranch(SkinRegion &region,DzSkinBinding *skin,DzBone *tip) {
+    if (!tip || !skin) return;
+    for (int i=0;i<skin->getNumBoneBindings();++i) {
+        auto *binding=skin->getBoneBinding(i);
+        auto *bone=binding?binding->getBone():nullptr;
+        auto *node=bone;
+        while (node && node!=tip) node=node->getNodeParent();
+        if (node) region.add(bone,13107); // At least 20% influence.
+    }
+}
+
 // Determine the low point of the posed skin from the wrist or ankle down.
 inline bool surfaceHeight(DzBone *tip,float &height) {
     auto figure=qobject_cast<DzFigure*>(tip->getSkeleton());
@@ -32,13 +43,7 @@ inline bool surfaceHeight(DzBone *tip,float &height) {
     if (!mesh || !skin || mesh->getNumVertices()<=0) return false;
     height=std::numeric_limits<float>::infinity();
     SkinRegion region(figure,mesh);
-    for (int i=0;i<skin->getNumBoneBindings();++i) {
-        auto *binding=skin->getBoneBinding(i);
-        auto *bone=binding?binding->getBone():nullptr;
-        auto *node=bone;
-        while (node && node!=tip) node=node->getNodeParent();
-        if (node) region.add(bone,13107); // At least 20% influence.
-    }
+    includeBranch(region,skin,tip);
     for (int index:region.vertices())
         height=std::min(height,mesh->getVertex(index)[1]);
     return std::isfinite(height);
