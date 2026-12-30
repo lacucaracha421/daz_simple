@@ -18,9 +18,10 @@ struct Hand {
         if (!arm.valid() || index<0 || index>=2) return false;
         wrist=arm.tip;
         side=index;
+        int matches[5][3]{};
         for (auto *node:wrist->getNodeChildren(true)) {
             auto *bone=qobject_cast<DzBone*>(node);
-            if (!bone || bone->getSkeleton()!=wrist->getSkeleton()) continue;
+            if (!bone || bone->getSkeleton()!=wrist->getSkeleton() || bone->getFollowBone()) continue;
             auto name=bone->getName().toLower().remove('_').remove('.').remove('-');
             if (name.isEmpty()) continue;
             const int segment=name.back().digitValue()-1;
@@ -32,14 +33,15 @@ struct Hand {
                 name.endsWith("pinky") || name.endsWith("little")?4:-1;
             if (digit<0) continue;
             auto &joint=digits[digit][segment];
-            if (joint) return false;
-            joint=bone;
+            joint=++matches[digit][segment]==1?bone:nullptr;
         }
         for (auto &row:digits) {
             for (int i=1;i<3;i++)
                 if (!row[i-1] || (row[i] && row[i]->getNodeParent()!=row[i-1])) row[i]=nullptr;
         }
-        return digits[1][0] && digits[4][0];
+        // A missing or ambiguous digit should not disable the others. Tools
+        // that need both outside knuckles check them separately in frame().
+        return std::any_of(digits.begin(),digits.end(),[](const Row &r){return r[0]!=nullptr;});
     }
     bool frame(QVector3D &out,QVector3D &forward) const {
         if (!wrist || !digits[1][0] || !digits[4][0]) return false;
@@ -105,16 +107,32 @@ public:
     }
 };
 
-inline void mirrorFingers(const Rig &rig,int side,bool &limited) {
-    Hand from,to;
-    if (!from.bind(rig.limbs[side],side) || !to.bind(rig.limbs[side^1],side^1)) return;
-    const auto a=worldRotation(from.wrist),b=worldRotation(to.wrist);
+inline bool mirrorFingers(const Hand &from,const Hand &to,bool &limited) {
+    if (!from.wrist || !to.wrist) return false;
+    bool moved=false;
     for (int i=0;i<5;i++) for (int j=0;j<3;j++) {
         const auto &src=from.digits[i][j], &dst=to.digits[i][j];
         if (!src || !hasTurnAxis(dst)) continue;
-        const auto q=a.conjugated()*worldRotation(src);
-        if (!turnAvailable(dst,b*QQuaternion(q.scalar(),q.x(),-q.y(),-q.z()))) limited=true;
+        // Mirror each local joint, independent of the two arms, wrists and
+        // metacarpals. Use exact channel values only for matching axes.
+        const auto q=fromDaz(src->getLocalRot());
+        const QQuaternion reflected(q.scalar(),q.x(),-q.y(),-q.z());
+        const auto source=rotations(src),target=rotations(dst);
+        if (!source[0] || !source[1] || !source[2]) continue;
+        const double xyz[]={source[0]->getValue(),-source[1]->getValue(),-source[2]->getValue()};
+        const DzVec3 angles(qDegreesToRadians(xyz[0]),qDegreesToRadians(xyz[1]),qDegreesToRadians(xyz[2]));
+        const auto check=fromDaz(dst->calcLocalRotation(angles));
+        if (std::min((check-reflected).length(),(check+reflected).length())<.00001f) {
+            for (int k=0;k<3;++k) {
+                auto *p=target[k];
+                if (!editable(p) || p->getOwner()!=dst) {
+                    if (!p || std::abs(p->getValue()-xyz[k])>.001) limited=true;
+                } else if (!poseAngle(p,xyz[k])) limited=true;
+            }
+        } else if (!turnAvailable(dst,worldRotation(dst->getNodeParent())*reflected)) limited=true;
+        moved=true;
     }
+    return moved;
 }
 
 // Fit the finger pads to a horizontal support plane at the current wrist.

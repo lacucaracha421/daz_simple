@@ -28,6 +28,9 @@ Windows의 PowerShell 7에서 `V:\tools\daz-quick`을 작업 폴더로 사용한
 | 마우스 입력과 되돌리기 | [direct.cpp](../native/direct.cpp), [direct.def](../native/direct.def) |
 | 뷰포트 클릭 판정, 카메라 회전·이동·확대 | [direct_camera.h](../native/direct_camera.h), [direct.cpp](../native/direct.cpp) |
 | 스튜디오 막대와 입력 | [direct_studio_bar.h](../native/direct_studio_bar.h), [direct.cpp](../native/direct.cpp) |
+| 손가락·시선 막대와 드래그 | [direct_detail_bar.h](../native/direct_detail_bar.h), [direct.cpp](../native/direct.cpp) |
+| 손가락별 굽힘·벌림과 복사 | [direct_fingers.h](../native/direct_fingers.h), [direct_hand.h](../native/direct_hand.h) |
+| 눈 관절 연결과 카메라 보기 | [direct_rig.h](../native/direct_rig.h), [direct_gaze.h](../native/direct_gaze.h), [direct_motion.h](../native/direct_motion.h) |
 | 뷰포트 모드, 조명과 배경 | [direct_studio.h](../native/direct_studio.h) |
 | Iray 품질 설정과 PNG 출력 | [direct_render.h](../native/direct_render.h) |
 | 화면 표시와 위치 변환 | [direct_overlay.h](../native/direct_overlay.h), [direct_projection.h](../native/direct_projection.h) |
@@ -139,6 +142,14 @@ Start-Process -FilePath (Join-Path $homeDir 'DAZStudio.exe') -WorkingDirectory $
 | 종료 처리 | 간편 화면에서 패널만 닫기 | 일반 레이아웃이 돌아오고 DAZ 창과 장면이 남는다. |
 
 영향을 받는 행만 확인한다. 저장 검사는 실험 폴더의 최근 파일을 갱신한다. 재사용할 값은 미리 보관한다. 기록에는 검사한 DLL의 해시, 인스턴스, 조작 결과와 미확인 범위를 남긴다.
+
+### 손가락과 시선 검증
+
+1. [백그라운드 조작 절차](#복잡한-자세-검증)로 실험 창 하나만 연다. 타샤와 Genesis 9을 선택할 때마다 막대의 인물 이름과 [손가락·시선](../README.md#손가락과-시선) 조작 가능 여부를 확인한다. 인물의 관절값은 뷰포트 입력으로만 바꾼다.
+2. 다섯 손가락을 하나씩 굽히고 벌린다. 끝마디와 엄지 맞섬도 조절한다. 선택한 손가락 이외의 회전, 손목과 팔, 반대 손, 다른 인물의 값이 유지되는지 확인한다. **반대 손에 복사** 전후에는 대응하는 마디의 로컬 회전을 대조한다. **손 초기화** 후에는 해당 손가락만 기본값이어야 한다.
+3. 정면에서 비껴난 카메라로 **카메라 보기**를 누른다. 각 눈의 기본 방향을 월드 회전으로 변환한 뒤 눈 중심에서 카메라로 향하는 벡터와 비교한다. 가동 한계 안에서 두 눈이 같은 지점을 봐야 한다. Genesis 9에서는 `getRawValue()`와 `getValue()`를 구분하고 추종 골격의 눈도 확인한다.
+4. 패드를 옆과 위로 끌고 바깥까지 움직인 뒤 **정면**을 누른다. [가동 범위](pose.md#시선-방향), 머리와 몸통의 회전, 눈 기본값의 복원을 확인한다. 눈 회전에 연동된 눈꺼풀은 골격에 따라 움직일 수 있다.
+5. 각 동작 뒤 뷰포트에 `Ctrl+Z`, `Ctrl+Y`를 보내기 전후 인물과 뼈의 위치·회전·크기를 대조한다. `Esc` 취소는 실행 취소 항목을 추가하지 않아야 한다. 손 모양과 구도를 고정한 채 카메라 보기와 수동 시선을 아래 절차로 렌더해 눈동자 방향을 비교한다.
 
 ### 스튜디오와 PNG 검증
 

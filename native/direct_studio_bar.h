@@ -47,6 +47,7 @@ public:
         area(Action::Final)={x+w-58,y+67,52,28};
         area(Action::Render)={x+6,y+100,w-12,30};
     }
+    QRectF bounds() const { return panel; }
     Action hit(QPointF local) const {
         if (!panel.contains(local)) return Action::None;
         for (int i=int(Action::Fold);i<=int(Action::Render);++i)

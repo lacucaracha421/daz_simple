@@ -15,6 +15,8 @@
 #include "direct_contact.h"
 #include "direct_camera.h"
 #include "direct_studio_bar.h"
+#include "direct_detail_bar.h"
+#include "direct_gaze.h"
 #include <QMenu>
 #include <QApplication>
 #include <QElapsedTimer>
@@ -33,6 +35,11 @@ class Overlay : public QWidget {
 public:
     Hud hud;
     StudioHud bar;
+    DetailHud details;
+    DetailBar detailBar() const {
+        return DetailBar(size(),hud.enabled && !hud.actor.isEmpty()?
+                         StudioBar(size(),hud,bar).bounds():QRectF{},details);
+    }
     explicit Overlay(QWidget *owner) : QWidget(owner, Qt::Tool | Qt::FramelessWindowHint |
         Qt::WindowDoesNotAcceptFocus | Qt::WindowTransparentForInput | Qt::NoDropShadowWindowHint) {
         setObjectName("DirectPoseOverlay");
@@ -48,6 +55,7 @@ private:
         p.setCompositionMode(QPainter::CompositionMode_SourceOver);
         direct::paint(p,size(),hud);
         StudioBar(size(),hud,bar).paint(p,bar);
+        detailBar().paint(p,details);
     }
 };
 
@@ -72,6 +80,8 @@ class Controls : public QObject {
     ShoulderFollow shoulder;
     EndTurn endTurn;
     HandShape shape;
+    std::array<Hand,2> hands;
+    using D=DetailAction;
     QQuaternion orientation;
     QHash<DzSkeleton*,unsigned> actorPins;
     QTimer notice;
@@ -87,9 +97,12 @@ class Controls : public QObject {
             && !dzApp->hasActiveModalWidget() && !QApplication::activePopupWidget()
             && main->isVisible() && !main->isMinimized();
     }
+    bool detailDrag() const { return layer && DetailHud::continuous(layer->details.pressed); }
     void finish(bool keep) {
         navigation.stop();
-        if (drag < 0) return;
+        const auto edit=layer?layer->details.pressed:D::None;
+        if (layer) layer->details.pressed=D::None;
+        if (drag < 0 && !DetailHud::continuous(edit)) return;
         drag = -1;
         if (layer) {
             layer->hud.dragging = layer->hud.hovered = -1;
@@ -102,7 +115,8 @@ class Controls : public QObject {
         if (view && QWidget::mouseGrabber() == view) view->releaseMouse();
         if (undo) {
             auto held = std::move(undo);
-            if (keep) held->accept(QStringLiteral("직접 관절 조작"));
+            if (keep) held->accept(edit==D::Pad?QStringLiteral("시선 방향"):
+                                   edit!=D::None?QStringLiteral("손가락 조작"):QStringLiteral("직접 관절 조작"));
             else held->cancel();
         }
     }
@@ -167,7 +181,8 @@ class Controls : public QObject {
         if (!same) {
             hud.actor=actor;
             hud.markers=std::move(next);
-            if (drag<0 && !navigation.active()) hud.hovered=pick(hud,view->mapFromGlobal(QCursor::pos()));
+            if (drag<0 && !navigation.active() && !detailDrag())
+                hud.hovered=pick(hud,view->mapFromGlobal(QCursor::pos()));
             layer->update();
         }
     }
@@ -188,6 +203,48 @@ class Controls : public QObject {
             restoreActivePose=false;
             mgr->setActiveTool(pose);
         }
+    }
+    void syncDetails() {
+        if (!rig.actor || !layer->hud.enabled || layer->hud.actor.isEmpty()) return;
+        auto &d=layer->details;
+        bool repaint=false;
+        auto set=[&](auto &dst,auto value) {
+            if (dst!=value) { dst=value; repaint=true; }
+        };
+        auto enabled=[](const Hand::Row &row) {
+            return std::any_of(row.begin(),row.end(),[](const auto &b){return hasTurnAxis(b);});
+        };
+        for (int s=0;s<2;++s)
+            set(d.hands[s],std::any_of(hands[s].digits.begin(),hands[s].digits.end(),enabled));
+        if (!d.hands[d.side] && d.hands[d.side^1]) set(d.side,d.side^1);
+        const auto &hand=hands[d.side];
+        bool match=false;
+        for (int i=0;i<5;++i) {
+            set(d.digits[i],enabled(hand.digits[i]));
+            for (int j=0;j<3;++j)
+                if (hand.digits[i][j] && hasTurnAxis(hands[d.side^1].digits[i][j])) match=true;
+        }
+        set(d.mirror,match);
+        if (!d.digits[d.digit] && d.hands[d.side])
+            set(d.digit,int(std::find(d.digits.begin(),d.digits.end(),true)-d.digits.begin()));
+        if (d.handOpen) {
+            const FingerPose pose(hand,d.digit);
+            for (int i=0;i<3;++i) {
+                const auto v=pose.value(FingerEdit(i));
+                auto &old=d.sliders[i];
+                if (old.low!=v.low || old.high!=v.high || std::abs(old.value-v.value)>.01f) {
+                    old=v;
+                    repaint=true;
+                }
+            }
+        }
+        const Gaze eyes(rig);
+        set(d.gaze,eyes.available());
+        if (d.eyesOpen) {
+            const auto next=eyes.pad();
+            if (QLineF(d.point,next).length()>.0005) set(d.point,next);
+        }
+        if (repaint) layer->update();
     }
     void refresh() {
         if (!layer || changing) return;
@@ -239,6 +296,7 @@ class Controls : public QObject {
         if (dirty) {
             DzSkeleton *previous=rig.actor.data();
             rig=resolveRig();
+            for (int i=0;i<2;++i) hands[i].bind(rig.limbs[i],i);
             dirty=false;
             auto *actor=rig.actor.data();
             if (actor && !actorPins.contains(actor)) {
@@ -268,6 +326,7 @@ class Controls : public QObject {
             layer->update();
         }
         markers();
+        syncDetails();
         if (!layer->isVisible()) layer->show();
     }
     enum class Option { Pin, Level, Floor, Flatten, Mirror, Figure };
@@ -330,6 +389,69 @@ class Controls : public QObject {
         refresh();
         layer->update();
     }
+    bool canEditDetails() const {
+        return available() && !dirty && view && layer->hud.enabled && rig.actor &&
+               rig.actor->isVisibleInViewport() && dzApp->getRenderMgr() && !dzApp->getRenderMgr()->isRendering();
+    }
+    void detailCommand(D a) {
+        auto &d=layer->details;
+        if (!canEditDetails() || !d.enabled(a)) return;
+        const auto bar=layer->detailBar();
+        if (a==D::Hand || a==D::Eyes) {
+            d.preferHand=a==D::Hand;
+            if (d.preferHand) d.handOpen=!bar.handExpanded();
+            else d.eyesOpen=!bar.eyesExpanded();
+            const auto next=layer->detailBar();
+            if (d.preferHand?d.handOpen && !next.handExpanded():d.eyesOpen && !next.eyesExpanded())
+                tell(QStringLiteral("스튜디오 접기 또는 뷰포트 확대"));
+        } else if (a==D::Left || a==D::Right) {
+            d.side=int(a)-int(D::Left);
+            d.preferHand=d.handOpen=true;
+        } else if (a>=D::Thumb && a<=D::Pinky) d.digit=int(a)-int(D::Thumb);
+        else if (a==D::Mirror || a==D::Reset || a==D::Camera || a==D::Forward) {
+            QScopedValueRollback<bool> guard(changing,true);
+            DzUndoStackHold action;
+            bool ok=false,limited=false;
+            QString label;
+            if (a==D::Mirror) {
+                label=QStringLiteral("반대 손에 복사");
+                ok=mirrorFingers(hands[d.side],hands[d.side^1],limited);
+            } else if (a==D::Reset) {
+                label=QStringLiteral("손 초기화");
+                for (const auto &row:hands[d.side].digits)
+                    for (const auto &joint:row) ok|=resetTurns(joint,limited);
+            } else {
+                label=a==D::Camera?QStringLiteral("카메라 보기"):QStringLiteral("정면 보기");
+                const Gaze eyes(rig);
+                ok=a==D::Camera?eyes.camera(view->getCamera(),limited):eyes.reset(limited);
+            }
+            if (ok) action.accept(label);
+            else action.cancel();
+            dzScene->update();
+            tell(!ok?(a==D::Camera?QStringLiteral("얼굴 앞쪽에 카메라 배치"):QStringLiteral("관절 잠금 확인"))
+                     :label+(limited?QStringLiteral(" · 가동 한계"):QStringLiteral(" 완료")));
+        }
+        syncDetails();
+        layer->update();
+    }
+    void moveDetail(QPointF local) {
+        auto &d=layer->details;
+        const auto a=d.pressed;
+        if (!canEditDetails() || !d.enabled(a)) { finish(false); return; }
+        if (undo && local==last) return;
+        last=local;
+        const auto value=layer->detailBar().input(a,local);
+        QScopedValueRollback<bool> guard(changing,true);
+        if (!undo) undo=std::make_unique<DzUndoStackHold>();
+        bool limited=false;
+        const bool ok=a==D::Pad?Gaze(rig).manual(value,limited):
+            FingerPose(hands[d.side],d.digit).apply(FingerEdit(int(a)-int(D::Curl)),float(value.x()),limited);
+        if (!ok) { finish(false); return; }
+        layer->hud.limited=limited;
+        dzScene->update();
+        syncDetails();
+        layer->update();
+    }
     void command(Option option,int id) {
         if (!layer || !rig.actor || dirty || changing || drag>=0 || !layer->hud.enabled
             || dzApp->isClosing() || dzScene->isLoading()) return;
@@ -366,7 +488,7 @@ class Controls : public QObject {
         } else if (option==Option::Mirror && id<8) {
             label=QStringLiteral("반대편에 복사");
             ok=mirrorLimb(rig,limb,limited);
-            if (ok && limb<2) mirrorFingers(rig,limb,limited);
+            if (ok && limb<2) mirrorFingers(hands[limb],hands[limb^1],limited);
         }
         if (ok) action.accept(label);
         else action.cancel();
@@ -532,15 +654,22 @@ class Controls : public QObject {
         if (!layer || changing || layer->bar.rendering) return false;
         auto type=e->type();
         auto &bar=layer->bar;
-        if (type==QEvent::ApplicationDeactivate || (type==QEvent::Hide && watched==view))
+        if (type==QEvent::ApplicationDeactivate || (type==QEvent::Hide && watched==view)) {
             bar.pressed=StudioAction::None;
-        if (drag>=0 || navigation.active()) {
+            if (!detailDrag()) layer->details.pressed=D::None;
+        }
+        if (drag>=0 || navigation.active() || detailDrag()) {
             if (type==QEvent::ApplicationDeactivate || (type==QEvent::Hide && watched==view)) {
                 finish(false);
                 return false;
             }
             if (type==QEvent::KeyPress || type==QEvent::ShortcutOverride) {
                 auto key=static_cast<QKeyEvent*>(e);
+                if (detailDrag() && key->modifiers().testFlag(Qt::ControlModifier) &&
+                    (key->key()==Qt::Key_Z || key->key()==Qt::Key_Y)) {
+                    e->accept();
+                    return true;
+                }
                 if (key->key()==Qt::Key_Escape) {
                     e->accept();
                     if (type==QEvent::KeyPress) {
@@ -550,6 +679,7 @@ class Controls : public QObject {
                     return true;
                 }
             }
+            if (detailDrag() && type==QEvent::Wheel) { e->accept(); return true; }
             if (drag>=0 && type==QEvent::Wheel) {
                 auto wheel=static_cast<QWheelEvent*>(e);
                 if (drag<4 || drag>=UpperBody::Torso) move(last,wheel->modifiers(),wheel->angleDelta().y()/120.f);
@@ -557,7 +687,7 @@ class Controls : public QObject {
                 return true;
             }
         }
-        if ((type==QEvent::KeyPress || type==QEvent::ShortcutOverride) && drag<0 && !navigation.active()
+        if ((type==QEvent::KeyPress || type==QEvent::ShortcutOverride) && drag<0 && !navigation.active() && !detailDrag()
             && view && layer->isVisible() && layer->hud.enabled && available()
             && (watched==view || QApplication::activeWindow()==main)) {
             auto *key=static_cast<QKeyEvent*>(e);
@@ -588,8 +718,9 @@ class Controls : public QObject {
             // that wheel through to DAZ creates a scene-camera undo entry.
             if (!navigation.active() && !inViewport(watched,view->mapFromGlobal(wheel->globalPosition())))
                 return false;
-            if (!navigation.active() && StudioBar(view->size(),layer->hud,bar)
-                    .hit(view->mapFromGlobal(wheel->globalPosition()))!=StudioAction::None) {
+            auto point=view->mapFromGlobal(wheel->globalPosition());
+            if (!navigation.active() && (StudioBar(view->size(),layer->hud,bar).hit(point)!=StudioAction::None
+                || layer->detailBar().hit(point)!=D::None)) {
                 e->accept();
                 return true;
             }
@@ -599,6 +730,18 @@ class Controls : public QObject {
         }
         auto mouse=static_cast<QMouseEvent*>(e);
         const QPointF local=view->mapFromGlobal(mouse->globalPosition());
+        if (detailDrag()) {
+            if (type==QEvent::MouseMove) {
+                if (mouse->buttons() & Qt::LeftButton) moveDetail(local);
+                else finish(false);
+            } else if (type==QEvent::MouseButtonRelease && mouse->button()==Qt::LeftButton) {
+                moveDetail(local);
+                finish(true);
+            } else if (type==QEvent::MouseButtonPress && mouse->button()==Qt::RightButton)
+                finish(false);
+            e->accept();
+            return true;
+        }
         if (drag>=0) {
             if (type==QEvent::MouseMove) {
                 if (mouse->buttons() & Qt::LeftButton) move(local,mouse->modifiers());
@@ -625,7 +768,15 @@ class Controls : public QObject {
             e->accept();
             return true;
         }
-        const auto hit=inViewport(watched,local)?StudioBar(view->size(),hud,bar).hit(local):StudioAction::None;
+        const bool inside=inViewport(watched,local);
+        auto &d=layer->details;
+        const auto detail=inside?layer->detailBar().hit(local):D::None;
+        if (detail!=d.hot) {
+            d.hot=detail;
+            if (detail!=D::None) hud.hovered=-1;
+            layer->update();
+        }
+        const auto hit=inside?StudioBar(view->size(),hud,bar).hit(local):StudioAction::None;
         if (hit!=bar.hot) {
             bar.hot=hit;
             if (hit!=StudioAction::None) hud.hovered=-1;
@@ -633,8 +784,26 @@ class Controls : public QObject {
         }
         // A DAZ tool may have grabbed a drag outside the bar while handles
         // were disabled. Never intercept its move or release over a button.
-        if (bar.pressed==StudioAction::None && (type==QEvent::MouseButtonRelease
+        if (bar.pressed==StudioAction::None && d.pressed==D::None && (type==QEvent::MouseButtonRelease
             || (type==QEvent::MouseMove && mouse->buttons()!=Qt::NoButton))) return false;
+        if (d.pressed!=D::None || (detail!=D::None && bar.pressed==StudioAction::None)) {
+            if (type==QEvent::MouseButtonRelease && mouse->button()==Qt::LeftButton) {
+                const auto pressed=d.pressed;
+                d.pressed=D::None;
+                if (detail==pressed) detailCommand(detail);
+            } else if (type==QEvent::MouseButtonPress && mouse->button()==Qt::LeftButton
+                       && canEditDetails()) {
+                d.pressed=d.enabled(detail)?detail:D::Surface;
+                if (detailDrag()) {
+                    hud.message.clear();
+                    view->grabMouse(detail==D::Pad?Qt::CrossCursor:Qt::SizeHorCursor);
+                    moveDetail(local);
+                }
+            }
+            if (type!=QEvent::MouseMove) layer->update();
+            e->accept();
+            return true;
+        }
         if (hit!=StudioAction::None || bar.pressed!=StudioAction::None) {
             if (type==QEvent::MouseButtonRelease && mouse->button()==Qt::LeftButton) {
                 const auto pressed=bar.pressed;
@@ -694,6 +863,7 @@ public:
     explicit Controls(DzMainWindow *host) : main(host), layer(new Overlay(host)) {
         studioNotice.setSingleShot(true);
         connect(&studioNotice,&QTimer::timeout,this,[this]{
+            if (layer && layer->details.pressed!=D::None) { studioNotice.start(500); return; }
             if (layer) { layer->bar.status.clear(); layer->update(); }
         });
         connect(dzScene,&DzScene::sceneClearStarting,this,[this]{
@@ -753,5 +923,5 @@ public:
 using DirectPosePlugin = direct::Plugin;
 DZ_CUSTOM_PLUGIN_DEFINITION(DirectPosePlugin);
 DZ_PLUGIN_AUTHOR("DAZ Quick");
-DZ_PLUGIN_VERSION(2,5,0,0);
-DZ_PLUGIN_DESCRIPTION(QStringLiteral("Pose figures, navigate the camera, light the scene and render PNGs with NVIDIA Iray."));
+DZ_PLUGIN_VERSION(2,6,0,0);
+DZ_PLUGIN_DESCRIPTION(QStringLiteral("Pose figures, fingers and eyes, navigate the camera, light the scene and render PNGs with NVIDIA Iray."));

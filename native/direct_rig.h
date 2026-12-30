@@ -25,6 +25,7 @@ struct Rig {
     std::array<Chain, 4> limbs{}; // Left arm, right arm, left leg, right leg.
     std::vector<QPointer<DzBone>> spine, neck; // Lowest to highest, excluding pelvis and head.
     QPointer<DzBone> head;
+    std::array<QPointer<DzBone>,2> eyes{};
     QPointer<DzBone> hip;
 
     bool hasBody() const {
@@ -49,7 +50,7 @@ struct Rig {
 
 namespace rig_detail {
 
-enum class Part { Unknown, Collar, UpperArm, Forearm, Hand, Thigh, Shin, Foot, Hip, Pelvis, Spine, Neck, Head };
+enum class Part { Unknown, Collar, UpperArm, Forearm, Hand, Thigh, Shin, Foot, Hip, Pelvis, Spine, Neck, Head, Eye };
 struct Role {
     Part part = Part::Unknown;
     int side = 0;
@@ -85,6 +86,8 @@ inline Role identify(QString name) {
         add(Part::Shin, "shin");
         add(Part::Shin, "calf");
         add(Part::Foot, "foot");
+        add(Part::Eye, "eye");
+        add(Part::Eye, "eyeball");
 
         auto central = [&](Part part, std::initializer_list<const char*> keys) {
             for (auto key : keys) table.insert(QString::fromLatin1(key), Role{part, 0});
@@ -161,6 +164,7 @@ inline DzBone* hipRoot(DzBone* child) {
 inline Rig bind(DzSkeleton* actor) {
     Rig result;
     std::array<int, 4> matches{};
+    std::array<int, 2> eyeMatches{};
     DzBone* head = nullptr;
     int heads = 0;
     DzBoneList bones;
@@ -171,6 +175,12 @@ inline Rig bind(DzSkeleton* actor) {
         if (end.part == Part::Head) {
             head = tip;
             ++heads;
+            continue;
+        }
+        if (end.part == Part::Eye && !tip->getFollowBone()) {
+            // Exact names only, never an eyelid, eyelash or follower target.
+            if (++eyeMatches[end.side]==1) result.eyes[end.side]=tip;
+            else result.eyes[end.side]=nullptr;
             continue;
         }
         const bool leg = end.part == Part::Foot;
@@ -185,6 +195,13 @@ inline Rig bind(DzSkeleton* actor) {
         result.limbs[index] = ++matches[index] == 1 ? Chain{upper, lower, tip, collar} : Chain{};
     }
     if (heads == 1) bindBody(result, head);
+    for (auto &eye:result.eyes) {
+        if (!eye) continue;
+        auto *parent=eye->getNodeParent();
+        while (parent && parent!=head && parent!=actor) parent=parent->getNodeParent();
+        if (heads!=1 || parent!=head || eye->getSkeleton()!=actor) eye=nullptr;
+        else result.head=head; // Eyes do not require a recognized spine chain.
+    }
     if (result.head || std::any_of(result.limbs.begin(), result.limbs.end(),
                                    [](const Chain& limb) { return limb.valid(); }))
         result.actor = actor;

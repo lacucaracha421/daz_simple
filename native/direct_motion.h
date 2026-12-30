@@ -2,6 +2,7 @@
 #include "direct_rig.h"
 #include "direct_projection.h"
 #include "direct_solver.h"
+#include <QtMath>
 #include <array>
 #include <cmath>
 #include <vector>
@@ -26,6 +27,32 @@ inline bool writeAngle(DzFloatProperty *p,double value) {
 inline std::array<DzFloatProperty*,3> rotations(DzNode *n) {
     return {n->getXRotControl(),n->getYRotControl(),n->getZRotControl()};
 }
+// setValue takes a keyed value. The visible angle can include a separate
+// controller (for example, the neutral eye divergence on a character).
+inline bool poseAngle(DzFloatProperty *p,double degrees) {
+    if (!editable(p) || !std::isfinite(degrees)) return false;
+    const auto goal=p->isClamped()?std::clamp(degrees,p->getMin(),p->getMax()):degrees;
+    double key=p->hasControllers()?p->adjustValue(float(goal)):goal;
+    if (!std::isfinite(key)) return false;
+    if (p->isClamped()) key=std::clamp(key,p->getMin(),p->getMax());
+    if (float(p->getRawValue())!=float(key)) p->setValue(float(key));
+    return std::abs(p->getValue()-degrees)<.001;
+}
+
+inline bool resetTurns(DzBone *bone,bool &limited) {
+    if (!bone) return false;
+    bool available=false;
+    for (auto *p:rotations(bone)) {
+        if (!editable(p) || p->getOwner()!=bone) continue;
+        const auto neutral=p->getDefaultValue();
+        const auto key=p->isClamped()?std::clamp(neutral,p->getMin(),p->getMax()):neutral;
+        if (p->getRawValue()!=key) p->setValue(float(key));
+        if (std::abs(p->getRawValue()-neutral)>.001) limited=true;
+        available=true;
+    }
+    return available;
+}
+
 inline bool canTurn(DzNode *n) {
     if (!n) return false;
     for (auto *p:rotations(n))
