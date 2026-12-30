@@ -13,10 +13,12 @@
 #include "direct_body.h"
 #include "direct_pelvis.h"
 #include "direct_contact.h"
+#include "direct_camera.h"
 #include <QMenu>
 #include <QApplication>
 #include <QKeyEvent>
 #include <QMouseEvent>
+#include <QScopedValueRollback>
 #include <QTimer>
 #include <QWindow>
 #include <memory>
@@ -53,6 +55,7 @@ class Controls : public QObject {
     bool toolChanged = true, restoreActivePose = false;
     Rig rig;
     Projection camera, frozen;
+    CameraNavigation navigation;
     Solver solver;
     UpperBody body;
     PinnedPose pinned;
@@ -76,6 +79,7 @@ class Controls : public QObject {
             && main->isVisible() && !main->isMinimized();
     }
     void finish(bool keep) {
+        navigation.stop();
         if (drag < 0) return;
         drag = -1;
         if (layer) {
@@ -154,7 +158,7 @@ class Controls : public QObject {
         if (!same) {
             hud.actor=actor;
             hud.markers=std::move(next);
-            if (drag<0) hud.hovered=pick(hud,view->mapFromGlobal(QCursor::pos()));
+            if (drag<0 && !navigation.active()) hud.hovered=pick(hud,view->mapFromGlobal(QCursor::pos()));
             layer->update();
         }
     }
@@ -194,6 +198,7 @@ class Controls : public QObject {
             invalidate();
             view = active;
         }
+        if (navigation.active() && !navigation.matches(view)) navigation.stop();
         QRect area(view->mapToGlobal(QPoint()),view->size());
         if (area != layer->geometry()) {
             finish(false);
@@ -415,10 +420,21 @@ class Controls : public QObject {
         layer->update();
         changing=false;
     }
+    bool inViewport(QObject *watched,QPointF local) const {
+        if (!QRectF(view->rect()).contains(local)) return false;
+        if (auto widget=qobject_cast<QWidget*>(watched))
+            return widget==view || view->isAncestorOf(widget);
+        // Qt3D can deliver events to a child QWindow rather than its QWidget.
+        if (auto window=qobject_cast<QWindow*>(watched)) {
+            while (window->parent()) window=window->parent();
+            return window==view->window()->windowHandle();
+        }
+        return false;
+    }
     bool eventFilter(QObject *watched,QEvent *e) override {
         if (!layer || changing) return false;
         auto type=e->type();
-        if (drag>=0) {
+        if (drag>=0 || navigation.active()) {
             if (type==QEvent::ApplicationDeactivate || (type==QEvent::Hide && watched==view)) {
                 finish(false);
                 return false;
@@ -427,18 +443,21 @@ class Controls : public QObject {
                 auto key=static_cast<QKeyEvent*>(e);
                 if (key->key()==Qt::Key_Escape) {
                     e->accept();
-                    if (type==QEvent::KeyPress) finish(false);
+                    if (type==QEvent::KeyPress) {
+                        if (navigation.active()) navigation.stop(true);
+                        else finish(false);
+                    }
                     return true;
                 }
             }
-            if (type==QEvent::Wheel) {
+            if (drag>=0 && type==QEvent::Wheel) {
                 auto wheel=static_cast<QWheelEvent*>(e);
                 if (drag<4 || drag>=UpperBody::Torso) move(last,wheel->modifiers(),wheel->angleDelta().y()/120.f);
                 e->accept();
                 return true;
             }
         }
-        if ((type==QEvent::KeyPress || type==QEvent::ShortcutOverride) && drag<0
+        if ((type==QEvent::KeyPress || type==QEvent::ShortcutOverride) && drag<0 && !navigation.active()
             && view && layer->isVisible() && layer->hud.enabled && available()
             && (watched==view || QApplication::activeWindow()==main)) {
             auto *key=static_cast<QKeyEvent*>(e);
@@ -456,9 +475,23 @@ class Controls : public QObject {
                 return true;
             }
         }
-        if (!view || !layer->isVisible() || (type!=QEvent::MouseButtonPress &&
-            type!=QEvent::MouseButtonDblClick && type!=QEvent::MouseButtonRelease &&
-            type!=QEvent::MouseMove)) return false;
+        if (type!=QEvent::MouseButtonPress && type!=QEvent::MouseButtonDblClick &&
+            type!=QEvent::MouseButtonRelease && type!=QEvent::MouseMove && type!=QEvent::Wheel)
+            return false;
+        if (!view || !layer->isVisible()) return false;
+        if (navigation.active() && (!navigation.matches(view) || !available())) navigation.stop();
+        if (type==QEvent::Wheel) {
+            if (!layer->hud.enabled || !available()) return false;
+            auto *wheel=static_cast<QWheelEvent*>(e);
+            if (!wheel->angleDelta().y() && !wheel->pixelDelta().y()) return false;
+            // Shift or Ctrl may still be held after a handle drag. Passing
+            // that wheel through to DAZ creates a scene-camera undo entry.
+            if (!navigation.active() && !inViewport(watched,view->mapFromGlobal(wheel->globalPosition())))
+                return false;
+            navigation.wheel(view,main->getViewportMgr(),wheel);
+            e->accept();
+            return true;
+        }
         auto mouse=static_cast<QMouseEvent*>(e);
         const QPointF local=view->mapFromGlobal(mouse->globalPosition());
         if (drag>=0) {
@@ -474,6 +507,19 @@ class Controls : public QObject {
             return true;
         }
         auto &hud=layer->hud;
+        if (navigation.active()) {
+            if (type==QEvent::MouseMove) {
+                if (navigation.held(mouse->buttons())) navigation.move(local);
+                else navigation.stop();
+            } else if (type==QEvent::MouseButtonRelease && navigation.released(mouse->button())) {
+                navigation.move(local);
+                // Bypass this filter only during synchronous native click delivery.
+                QScopedValueRollback<bool> replay(changing,true);
+                if (!navigation.finish()) return false;
+            }
+            e->accept();
+            return true;
+        }
         if (type==QEvent::MouseButtonRelease) return false;
         if (type==QEvent::MouseMove) {
             int hot=pick(hud,local);
@@ -484,18 +530,12 @@ class Controls : public QObject {
         const bool control=mouse->modifiers()==Qt::ControlModifier;
         const bool fingers=mouse->modifiers()==(Qt::ShiftModifier|Qt::ControlModifier);
         const bool right=mouse->button()==Qt::RightButton;
-        if ((!right && mouse->button()!=Qt::LeftButton)
+        const bool middle=mouse->button()==Qt::MiddleButton;
+        if ((!right && !middle && mouse->button()!=Qt::LeftButton)
             || (!shift && !control && !fingers && mouse->modifiers()!=Qt::NoModifier)
-            || !QRectF(view->rect()).contains(local) || !available()) return false;
-        if (auto widget=qobject_cast<QWidget*>(watched)) {
-            if (widget!=view && !view->isAncestorOf(widget)) return false;
-        } else if (auto window=qobject_cast<QWindow*>(watched)) {
-            // Qt3D can deliver events to a child QWindow rather than its QWidget.
-            while (window->parent()) window=window->parent();
-            if (window!=view->window()->windowHandle()) return false;
-        } else return false;
+            || !inViewport(watched,local) || !available()) return false;
         if (toggleRect(view->size()).contains(local)) {
-            if (shift || control || fingers || right) return false;
+            if (shift || control || fingers || right || middle) return false;
             hud.enabled=!hud.enabled;
             toolChanged=true;
             hud.hovered=-1;
@@ -507,9 +547,15 @@ class Controls : public QObject {
             const int id=pick(hud,local);
             const auto area=detail::modeArea(toggleRect(view->size()),view->size());
             if (fingers && (right || id<0 || id>1)) return false;
-            if (hud.hasHip && area.contains(local) && !right && !control && !shift && !fingers) {
+            if (hud.hasHip && area.contains(local)) {
+                if (right || middle || control || shift || fingers) return false;
                 if (hud.figure!=(local.x()>=area.center().x())) command(Option::Figure,PinnedPose::Handle);
-            } else if (id<0) return false;
+            } else if (id<0) {
+                if (mouse->modifiers()!=Qt::NoModifier || mouse->buttons()!=mouse->button()
+                    || !navigation.begin(view,main->getViewportMgr(),watched,mouse,local)) return false;
+                hud.hovered=-1;
+                layer->update();
+            } else if (middle) return false;
             else if (right && !control && !shift && (id<8 || id==PinnedPose::Handle))
                 menu(id,mouse->globalPosition().toPoint());
             else if (control && !right && id<8) command(Option::Pin,id);
@@ -574,5 +620,5 @@ public:
 using DirectPosePlugin = direct::Plugin;
 DZ_CUSTOM_PLUGIN_DEFINITION(DirectPosePlugin);
 DZ_PLUGIN_AUTHOR("DAZ Quick");
-DZ_PLUGIN_VERSION(2,3,0,0);
-DZ_PLUGIN_DESCRIPTION(QStringLiteral("Pose figures with viewport handles, independent anchors and surface controls."));
+DZ_PLUGIN_VERSION(2,4,0,0);
+DZ_PLUGIN_DESCRIPTION(QStringLiteral("Pose figures with viewport handles, anchors, surface controls and camera navigation."));

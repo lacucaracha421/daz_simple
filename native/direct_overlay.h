@@ -314,7 +314,7 @@ inline void info(QPainter &p,const QSize &size,const QRectF &toggle,const Hud &h
         extra=(hud.pins & (1u<<id))?QStringLiteral("Ctrl+클릭 해제"):QStringLiteral("Ctrl+클릭 고정");
         if (id<2) extra+=QStringLiteral(" · Ctrl+Shift 손가락");
     } else {
-        hint=QStringLiteral("끌어서 조작 · Shift 회전 · 우클릭 옵션");
+        hint=QStringLiteral("빈 곳  왼쪽 회전 · 오른쪽/가운데 이동");
         extra=pinSummary(hud);
     }
     if (!hud.message.isEmpty() && hud.dragging<0) extra=hud.message;

@@ -65,6 +65,15 @@ public:
              * QQuaternion::fromAxisAndAngle(up,float(offset.x())*.45f)
              * QQuaternion::fromAxisAndAngle(right,float(offset.y())*.45f);
     }
+    // Screen displacement on a plane through the camera's focal target.
+    // This also accounts for the aspect frame and orthographic views.
+    bool panBasis(QVector3D pivot,QVector3D &across,QVector3D &down) const {
+        QVector3D origin;
+        if (!basis(pivot,origin,across,down)) return false;
+        across/=span;
+        down/=span;
+        return true;
+    }
     bool project(QVector3D p, QPointF &pixel) const {
         if (QVector3D::dotProduct(p-center.start,center.dir) <= 0) return false;
         QVector3D o,x,y;

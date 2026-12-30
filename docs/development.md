@@ -26,6 +26,7 @@ Windows의 PowerShell 7에서 `V:\tools\daz-quick`을 작업 폴더로 사용한
 | DAZ 시작·종료, 모델 연결, 카메라, 레이아웃 | [native/plugin.cpp](../native/plugin.cpp)의 `TashaPlugin` |
 | 관절 매핑, 프리셋, 파일, 실행 취소 | 같은 파일의 `Rig`, `presets`, `run`과 [포즈 규격](pose.md) |
 | 마우스 입력과 되돌리기 | [direct.cpp](../native/direct.cpp), [direct.def](../native/direct.def) |
+| 뷰포트 클릭 판정, 카메라 회전·이동·확대 | [direct_camera.h](../native/direct_camera.h), [direct.cpp](../native/direct.cpp) |
 | 화면 표시와 위치 변환 | [direct_overlay.h](../native/direct_overlay.h), [direct_projection.h](../native/direct_projection.h) |
 | 골반·몸통 이동에 따른 관절 고정 | [direct_pelvis.h](../native/direct_pelvis.h), [direct_solver.h](../native/direct_solver.h) |
 | 인물 전체 이동, 어깨, 손목·발목 회전과 좌우 복사 | [direct_motion.h](../native/direct_motion.h) |
@@ -127,6 +128,8 @@ Start-Process -FilePath (Join-Path $homeDir 'DAZStudio.exe') -WorkingDirectory $
 | 손발과 손가락 | 손목·발목에서 Shift 드래그와 휠 사용 → 손목에서 Ctrl+Shift 드래그와 휠 사용 → 반대편에 복사 | 관절 중심을 옮기지 않고 회전한다. 손가락을 굽히거나 벌리고 엄지를 접을 수 있다. 복사와 손 모양 변경을 따로 되돌린다. |
 | 바닥 | 손발을 바닥 가까이 옮긴 뒤 오른쪽 클릭 메뉴에서 수평 맞춤 → 바닥에 놓기 | 손가락과 신발을 포함한 변형 메시의 최저점과 월드 Y=0의 차이를 확인한다. 관절 중심의 높이와 구분한다. |
 | 선택 변경 | 다른 인물을 추가하고 각 인물을 선택한다. | 이름과 표시점이 선택을 따라 이동한다. 여러 인물의 선택을 모두 해제하면 표시점이 사라진다. |
+| 클릭과 드래그 | 표시점을 피해 인물과 배경을 왼쪽 클릭 → 배경과 손목을 각각 오른쪽 클릭 → 배경에서 오른쪽 버튼으로 끌기 | 선택과 해제가 작동한다. 배경에서는 DAZ 메뉴가, 손목에서는 관절 메뉴가 열린다. 끌면 메뉴 없이 화면이 이동한다. |
+| 카메라와 실행 취소 | 원근 보기와 장면 카메라에서 각각 손목을 옮긴 뒤 빈 곳에서 왼쪽·오른쪽·가운데 버튼으로 차례로 끌기 → 휠 → `Ctrl+Z` | 회전할 때 초점이 유지되고 화면을 옮길 때 카메라 방향이 유지된다. 휠은 한 번만 적용된다. 실행 취소 한 번으로 구도는 유지한 채 원래 자세로 돌아간다. |
 | 자세와 저장 | 인사 → 머리 좌우 회전 37° → 저장 → 중립 → 되돌리기 | 37° 인사로 돌아온다. `test\native-poses\`에 시점별 파일과 `latest.pose`가 생긴다. |
 | 불러오기 | 시선 → 불러오기 | [예시 값](pose.md)과 일치한다. 일반 `poses\`는 바뀌지 않는다. |
 | 카메라와 화면 | 얼굴 보기 → 전신 보기 → DAZ 패널 두 번 | 구도와 도구 표시가 바뀌고 포즈가 유지된다. |
