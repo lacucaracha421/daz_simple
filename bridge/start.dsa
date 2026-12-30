@@ -1,0 +1,19 @@
+(function(){
+    var base="V:/tools/daz-quick/", session=String(App.scriptArgs[0]);
+    if(!/^t[0-9]+$/.test(session) || App.instanceNameSuffix().indexOf("[TashaPose")<0) return;
+    var folder=base+"runtime/"+session+"/";
+    function report(s){var f=new DzFile(folder+"ready");if(f.open(DzFile.WriteOnly)){f.writeLine(s);f.close();}}
+    try{
+        if(Scene.getNumNodes()!==0) throw Error("Scene is occupied");
+        var cm=App.getContentMgr(), root=base+"model/Library";
+        if(!cm.contentDirectoryIsMapped(root))cm.addContentDirectory(root);
+        var pm=MainWindow.getPaneMgr();
+        if(pm.getNumPaneGroups()<2)pm.restoreLayout("C:/Program Files/DAZ 3D/DAZStudio6/resources/layouts/City Limits Lite.dsx",false);
+        pm.saveLayout(folder+"standard.dsx","DAZ Studio");
+        pm.restoreLayout(base+"bridge/Studio.dsx",false);
+        pm.hideAllToolBars();
+        if(!cm.openFile(root+"/Tasha.duf",true)||!Scene.findNode("Tasha"))throw Error("Could not open Tasha.duf");
+        Scene.selectAllNodes(false);
+        App.postScriptEvent(false,base+"bridge/pose.dsa",[session]);
+    }catch(e){print("TQP: startup "+e+" at "+e.lineNumber);report("error");}
+})();

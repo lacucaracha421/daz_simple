@@ -1,0 +1,18 @@
+(function(){
+function log(t){print("TQ: "+t);}
+try{
+log("start " + App.versionString + " " + App.instanceNameSuffix() + " args " + App.scriptArgs);
+function methods(obj,re){var a=[]; for(var p in obj)if(re.test(p))a.push(p); log(a.join(" "));}
+methods(MainWindow,/show|tool|pane|hide|layout|size|menu|width|height|frame|geometry|close/i);
+methods(MainWindow.getPaneMgr(),/hide|show|visib|toolbar|paneGroup|collapse|expand|layout/i);
+methods(App.getContentMgr(),/directory|file/i);
+methods(Scene,/load|open|clear|modified|save|findNode/i);
+var vp=MainWindow.getViewportMgr().getActiveViewport();
+methods(vp,/view|canvas|size|frame/i);methods(vp.get3DViewport(),/view|camera|aim|frame|fit|position|shade|style|box/i);
+var camera=vp.get3DViewport().getCamera();
+methods(camera,/focus|pos|aim|point|rot|frame|lens|focal|axis|orbit/i);
+log("timer "+typeof DzTimer+" "+typeof setInterval+" "+typeof DzFile+" "+typeof DzPersistentMenu+" "+typeof DzScript+" "+typeof DzApp);
+var t=new DzTimer(); var count=0; t.timeout.connect(function(){log("timeout "+(++count)); if(count==3)t.stop();}); t.start(700);
+log("end");
+}catch(e){log("fail "+e+" "+e.lineNumber);}
+})();

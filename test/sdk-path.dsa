@@ -1,0 +1,11 @@
+(function(){
+  if (App.instanceNameSuffix().indexOf("[TashaPoseSDKLab]")<0) return;
+  var f=new DzFile("V:/tools/daz-quick/test/sdk-path.txt");
+  if(f.open(DzFile.WriteOnly)){
+    f.writeLine(App.instanceName());
+    f.writeLine(App.getAppDataPath());
+    f.writeLine(App.getAppDataInstancePath());
+    f.writeLine(String(App.getStandardPaths(App.SPPlugins)));
+    f.close();
+  }
+})();

@@ -1,0 +1,4 @@
+LIBRARY dsp_tasha_pose
+EXPORTS
+    getSDKVersion @1
+    getPluginDefinition @2

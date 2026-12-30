@@ -1,0 +1,162 @@
+// Dedicated DAZ workspace. Only accepts the enumerated operations from our local control panel.
+(function(){
+ var base="V:/tools/daz-quick/", session=String(App.scriptArgs[0]);
+ if(!/^t[0-9]+$/.test(session)||App.instanceNameSuffix().indexOf("[TashaPose")<0)return;
+ var dir=base+"runtime/"+session+"/", closing=false, compact=true;
+ function put(path,line){
+    var f=new DzFile(path); if(!f.open(DzFile.WriteOnly))return false;
+    f.writeLine(line); f.close(); return true;
+ }
+ function read(path){
+    var f=new DzFile(path);if(!f.exists()||!f.open(DzFile.ReadOnly))return "";
+    var line=f.readLine().trim();f.close();return line;
+ }
+ function layout(quick){
+    var mgr=MainWindow.getPaneMgr();
+    mgr.restoreLayout(quick?base+"bridge/Studio.dsx":dir+"standard.dsx",false);
+    if(quick){mgr.hideAllToolBars(); Scene.selectAllNodes(false);}
+    compact=quick; var vp=MainWindow.getViewportMgr().getActiveViewport().get3DViewport(); vp.shadeStyle=vp.Textured;vp.floorStyle=vp.NoFloor;vp.aspectOn=false;
+ }
+ function camera(face){
+    var v=MainWindow.getViewportMgr().getActiveViewport().get3DViewport();
+    var c=v.getCamera();
+    if(!c || Scene.findNodeIndex(c)>=0) return "camera";
+    v.shadeStyle=v.Textured; v.floorStyle=v.NoFloor;v.aspectOn=false;
+    var d=face?106:265;
+    c.setWSRot(new DzQuat(0,0,0,1));c.setWSPos(new DzVec3(0,face?148:86,d));
+    c.focalLength=45;c.focalDistance=d;
+    return face?"face":"frame";
+ }
+ var presets={
+   rest:[0,0,0,0,0,0,0,0,0,0,0,0],
+   relax:[-8,2,6,0,5,3,12,8,0,5,0,7],
+   hello:[-9,3,5,0,4,70,10,88,3,0,4,0],
+   look:[32,-4,12,3,6,4,15,22,0,8,0,11]
+ };
+ var basePoses=App.instanceNameSuffix().indexOf("Lab")>=0 ? dir : base+"poses/";
+ var lo=[-65,-35,-40,-30,0,0,0,0,-20,-20,0,0],hi=[65,35,40,40,150,150,135,135,95,95,125,125];
+ var actor=Scene.findNode("Tasha"), history=[], lastEdit=0, props=[];
+ function rotation(name,axis){
+    var b=actor.findBone(name);if(!b)throw Error("Missing bone "+name);
+    return axis=="X"?b.getXRotControl():(axis=="Y"?b.getYRotControl():b.getZRotControl());
+ }
+ function bind(index,name,axis,scale,offset){
+    props.push({i:index,control:rotation(name,axis),k:scale,b:offset||0});
+ }
+ function setup(){
+    bind(0,"head","Y",0.7);bind(0,"neck1","Y",0.30);
+    bind(1,"head","X",0.7);bind(1,"neck2","X",0.30);
+    for(var i=1;i<=4;i++){bind(2,"spine"+i,"Y",0.25);bind(3,"spine"+i,"X",0.25);}
+    for(var s=0;s<2;s++){
+       var prefix=s?"r_":"l_", sign=s?-1:1;
+       bind(4+s,prefix+"upperarm","Z",sign*0.89,-sign*33);
+       bind(4+s,prefix+"shoulder","Z",sign*0.11);
+
+       bind(8+s,prefix+"thigh","X",-1);
+       bind(10+s,prefix+"shin","X",1);
+    }
+ }
+ function snapshot(){
+    var out=[];
+    for(var j=0;j<props.length;j++){
+        var p=props[j];if(out[p.i]===undefined)out[p.i]=Math.max(lo[p.i],Math.min(hi[p.i],Math.round((p.control.getValue()-p.b)/p.k)));
+    }
+    return out;
+ }
+ function valid(values){
+    if(values.length!==12)return false;
+    for(var j=0;j<12;j++)if(!isFinite(values[j])||values[j]<lo[j]||values[j]>hi[j])return false;
+    return true;
+ }
+ function apply(values,only){
+    // Shoulder direction in this A-pose is diagonal. Flex the elbow toward the camera
+    // with a second rotation for a visible upright forearm on a raised arm.
+    for(var j=0;j<props.length;j++){
+       var p=props[j];if(only>=0 && only!=p.i) continue;
+
+       p.control.setValue(p.k*values[p.i]+p.b);
+    }
+    for(var s=0;s<2;s++){
+       if(only>=0 && only!=6+s && only!=4+s)continue;
+       var side=s?"r_forearm":"l_forearm",sign=s?-1:1;
+       var wave=Math.max(0,Math.min(1,(values[4+s]-28)/42));
+       var bent=values[6+s];
+       rotation(side,"X").setValue(-bent*(1-wave)*0.75);
+       rotation(side,"Y").setValue(-sign*bent*(1-wave)*0.70);
+       rotation(side,"Z").setValue(sign*bent*wave);
+    }
+ }
+ function current(){
+    var out=snapshot();
+    for(var s=0;s<2;s++){
+      var name=s?"r_forearm":"l_forearm";
+      out[6+s]=Math.min(135,Math.round(Math.abs(rotation(name,"Z").getValue())+Math.abs(rotation(name,"X").getValue())/0.75));
+    }
+    return out;
+ }
+ function remember(before,drag){
+    var t=Date.now();
+    if(!drag||!lastEdit||t-lastEdit>420){history.push(before);if(history.length>70)history.shift();}
+    lastEdit=drag?t:0;
+ }
+ function run(line){
+    var args=line.split(" "),op=args[0],before=current(),i;
+    if(op=="sync")return "ok";
+    if(op=="frame"||op=="face")return camera(op=="face");
+    if(op=="toggleui"){layout(!compact);return compact?"compact":"normal";}
+    if(op=="save"){
+       var name="Tasha-"+Date.now()+".pose", data=before.join(" ");
+       if(!put(basePoses+name,data)||!put(basePoses+"latest.pose",data))return "ioerror";
+       return "saved";
+    }
+    var values,only=-1;
+    if(op=="undo"){if(!history.length)return "empty";values=history.pop();lastEdit=0;}
+    else if(op=="load"){var l=read(basePoses+"latest.pose");if(!l)return "nosave";values=l.split(" ").map(Number);}
+    else if(op=="preset" && /^(rest|relax|hello|look)$/.test(args[1]))values=presets[args[1]];
+    else if(op=="set" && /^\d+$/.test(args[1]) && +args[1]<12){
+       only=Number(args[1]);values=before.slice(0); values[only]=Number(args[2]);
+    }else return "error";
+    if(!valid(values))return "error";
+    if(op!="undo" && before.join()!=values.join()) remember(before,op=="set");
+    if(compact && Scene.getPrimarySelection())Scene.selectAllNodes(false);
+    beginUndo();
+    try{apply(values,only);acceptUndo("Tasha pose");}catch(err){cancelUndo();throw err;}
+    return op=="preset"?args[1]:op;
+ }
+ try{
+    setup();camera(false);apply(presets.relax,-1);
+    MainWindow.aboutToClose.connect(function(){closing=true;});
+    var req=new DzFile(dir+"cmd"), stop=new DzFile(dir+"stop"), previous="",start=Date.now(),seq=0;
+    var active=true, lastSync=0;
+    put(dir+"ready","ready "+current().join(" "));
+    print("TQP: ready "+session);
+    while(!closing){
+       sleep(active?17:45);
+       if(closing)break;
+       if(stop.exists())break;
+       if(App.hasActiveModalWidget()||Scene.isLoading())continue;
+       if(!req.exists()){
+          active=Date.now()-start<500;
+          if(!active && Date.now()-lastSync>450 && actor && actor==Scene.findNode("Tasha")){
+             var now=current().join(" ");
+             if(previous!=now){previous=now;put(dir+"state",seq+" "+now);}
+             lastSync=Date.now();
+          }
+          continue;
+       }
+       var command=read(dir+"cmd");if(!command)continue;
+       req.remove();
+       var at=command.indexOf(" "),id=Number(command.substr(0,at));
+       if(at<1||!isFinite(id)||id<=seq)continue;
+       seq=id;var status="error";
+       try{
+          status=(actor && Scene.findNode("Tasha")==actor)?run(command.substring(at+1)):"missing";
+          if(status!="missing")previous=current().join(" ");
+       }catch(err){print("TQP: command "+err+" at "+err.lineNumber);}
+       put(dir+"ack",String(seq)+" "+status+" "+previous);
+       active=true;start=Date.now();
+    }
+    if(!closing && compact)layout(false);
+    put(dir+"done","done");
+ }catch(e){print("TQP: fail "+e+" at "+e.lineNumber);put(dir+"ready","error");}
+})();
