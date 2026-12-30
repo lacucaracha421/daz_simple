@@ -1,9 +1,6 @@
 #pragma once
 #include "direct_motion.h"
-#include "dzfigure.h"
-#include "dzobject.h"
-#include "dzskinbinding.h"
-#include "dzvertexmesh.h"
+#include "direct_skin.h"
 #include <limits>
 
 namespace direct {
@@ -80,7 +77,7 @@ public:
             axis[i]=QVector3D::crossProduct(normal,dir).normalized();
             for (int j=0;j<3 && row[j];j++) {
                 initial[i][j]=worldRotation(row[j]);
-                any|=canTurn(row[j]);
+                any|=hasTurnAxis(row[j]);
             }
         }
         return any;
@@ -98,10 +95,10 @@ public:
             const auto fan=QQuaternion::fromAxisAndAngle(normal,spread);
             float total=0;
             for (int j=0;j<3 && row[j];j++) {
-                if (!canTurn(row[j])) continue;
+                if (!hasTurnAxis(row[j])) continue;
                 total+=bend*(j==0?.85f:j==1?1.f:.62f);
                 const auto q=QQuaternion::fromAxisAndAngle(axis[i],total);
-                if (!turnTo(row[j],fan*q*initial[i][j])) exact=false;
+                if (!turnAvailable(row[j],fan*q*initial[i][j])) exact=false;
             }
         }
         return exact;
@@ -114,9 +111,9 @@ inline void mirrorFingers(const Rig &rig,int side,bool &limited) {
     const auto a=worldRotation(from.wrist),b=worldRotation(to.wrist);
     for (int i=0;i<5;i++) for (int j=0;j<3;j++) {
         const auto &src=from.digits[i][j], &dst=to.digits[i][j];
-        if (!src || !canTurn(dst)) continue;
+        if (!src || !hasTurnAxis(dst)) continue;
         const auto q=a.conjugated()*worldRotation(src);
-        if (!turnTo(dst,b*QQuaternion(q.scalar(),q.x(),-q.y(),-q.z()))) limited=true;
+        if (!turnAvailable(dst,b*QQuaternion(q.scalar(),q.x(),-q.y(),-q.z()))) limited=true;
     }
 }
 
@@ -124,17 +121,7 @@ inline void mirrorFingers(const Rig &rig,int side,bool &limited) {
 // The whole hand can then be moved to a table, a floor or another surface.
 // Sample weighted skin only on demand, never in the continuous drag path.
 class PalmContact {
-    struct Patch {
-        std::vector<int> indices;
-        void append(DzSkinBinding *skin,DzBone *bone,int count) {
-            auto *binding=bone?skin->findBoneBinding(bone):nullptr;
-            auto *map=binding?binding->getWeights():nullptr;
-            if (!map || map->getNumWeights()!=count) return;
-            const auto *values=map->getWeights();
-            if (!values) return;
-            for (int i=0;i<count;++i) if (values[i]>=26214) indices.push_back(i);
-        }
-    };
+    using Patch=std::vector<int>;
     Hand hand;
     Patch palm;
     std::array<Patch,5> pads;
@@ -158,7 +145,7 @@ class PalmContact {
         QVector3D heel,front;
         bool backFound=false,frontFound=false;
         auto visit=[&](const Patch &patch,bool base) {
-            for (int index:patch.indices) {
+            for (int index:patch) {
                 const auto p=position(mesh->getVertex(index))-origin;
                 const float along=QVector3D::dotProduct(p,forward)/length;
                 if (base && along>0 && along<.55f && (!backFound || p.y()<heel.y())) {
@@ -187,13 +174,17 @@ public:
         if (!hand.bind(chain,side) || !hand.frame(normal,front)) return false;
         actor=qobject_cast<DzFigure*>(hand.wrist->getSkeleton());
         if (!actor || !actor->getSkinBinding() || !actor->getObject()) return false;
-        auto *skin=actor->getSkinBinding();
         auto *geom=actor->getObject()->getCachedGeom();
         if (!geom || (count=geom->getNumVertices())<1) return false;
-        palm.append(skin,hand.wrist,count);
-        for (int i=0;i<5;i++)
-            for (auto &b:hand.digits[i]) pads[i].append(skin,b,count);
-        if (palm.indices.empty() || pads[1].indices.empty() || pads[4].indices.empty()) return false;
+        SkinRegion base(actor,geom);
+        base.add(hand.wrist,26214); // 40% or greater skin influence.
+        palm=base.vertices();
+        for (int i=0;i<5;i++) {
+            SkinRegion digit(actor,geom);
+            for (auto &b:hand.digits[i]) digit.add(b,26214);
+            pads[i]=digit.vertices();
+        }
+        if (palm.empty() || pads[1].empty() || pads[4].empty()) return false;
         EndTurn turn;
         if (!turn.begin(chain,true) || !turn.apply(QQuaternion::rotationTo(normal,up))) return false;
         if (!update() || !hand.frame(normal,front) || !support(front,limited)) return false;
@@ -201,24 +192,24 @@ public:
         // Straighten each phalanx in its own plane without closing the fan.
         for (auto &row:hand.digits) {
             for (int j=0;j<3 && row[j];++j) {
-                if (!canTurn(row[j])) continue;
+                if (!hasTurnAxis(row[j])) continue;
                 const auto dir=Hand::direction(row,j);
                 auto flat=dir;
                 flat.setY(0);
                 if (flat.length()<.1f*dir.length() || QVector3D::dotProduct(flat,front)<0)
                     flat=front;
-                if (!turnTo(row[j],QQuaternion::rotationTo(dir,flat)*worldRotation(row[j]))) limited=true;
+                if (!turnAvailable(row[j],QQuaternion::rotationTo(dir,flat)*worldRotation(row[j]))) limited=true;
             }
         }
         for (int pass=0;pass<3;++pass) {
             if (!update()) return false;
             float plane=std::numeric_limits<float>::infinity();
-            for (int j:palm.indices) plane=std::min(plane,mesh->getVertex(j)[1]);
+            for (int j:palm) plane=std::min(plane,mesh->getVertex(j)[1]);
             if (!std::isfinite(plane)) return false;
             bool changed=false;
             for (int i=0;i<5;i++) {
                 const auto &row=hand.digits[i];
-                if (!canTurn(row[0]) || pads[i].indices.empty()) continue;
+                if (!hasTurnAxis(row[0]) || pads[i].empty()) continue;
                 const auto base=position(row[0]->getWSPos());
                 QVector3D dir;
                 for (int j=0;j<3 && row[j];++j) dir+=Hand::direction(row,j);
@@ -227,7 +218,7 @@ public:
                 if (span<.01f) continue;
                 dir/=span;
                 float pitch=-180;
-                for (int n:pads[i].indices) {
+                for (int n:pads[i]) {
                     const auto p=position(mesh->getVertex(n));
                     const float lever=QVector3D::dotProduct(p-base,dir);
                     if (lever<span*.25f) continue;
@@ -236,7 +227,7 @@ public:
                 if (pitch<=-179 || std::abs(pitch)<.15f) continue;
                 const auto q=QQuaternion::fromAxisAndAngle(QVector3D::crossProduct(dir,up),
                                                            std::clamp(pitch,-25.f,25.f));
-                if (!turnTo(row[0],q*worldRotation(row[0]))) limited=true;
+                if (!turnAvailable(row[0],q*worldRotation(row[0]))) limited=true;
                 changed=true;
             }
             if (!changed) break;

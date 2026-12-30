@@ -566,5 +566,5 @@ public:
 using DirectPosePlugin = direct::Plugin;
 DZ_CUSTOM_PLUGIN_DEFINITION(DirectPosePlugin);
 DZ_PLUGIN_AUTHOR("DAZ Quick");
-DZ_PLUGIN_VERSION(2,1,0,0);
+DZ_PLUGIN_VERSION(2,2,0,0);
 DZ_PLUGIN_DESCRIPTION(QStringLiteral("Pose figures with viewport handles, independent anchors and surface controls."));

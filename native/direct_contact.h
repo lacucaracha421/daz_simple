@@ -1,10 +1,6 @@
 #pragma once
 #include "direct_hand.h"
 #include "dzbox3.h"
-#include "dzfigure.h"
-#include "dzobject.h"
-#include "dzskinbinding.h"
-#include "dzvertexmesh.h"
 #include <limits>
 
 namespace direct {
@@ -26,8 +22,7 @@ inline bool groundFigure(const Rig &rig) {
     return std::isfinite(floor) && moveTo(actor,position(actor->getWSPos())-QVector3D(0,floor,0));
 }
 
-// Use the actual evaluated skin only when vertex indices correspond to its
-// weight maps. A bounding box of a bone would measure its pivot, not its sole.
+// Determine the low point of the posed skin from the wrist or ankle down.
 inline bool surfaceHeight(DzBone *tip,float &height) {
     auto figure=qobject_cast<DzFigure*>(tip->getSkeleton());
     if (!figure || !figure->getObject() || !figure->getSkinBinding()) return false;
@@ -36,22 +31,16 @@ inline bool surfaceHeight(DzBone *tip,float &height) {
     auto skin=figure->getSkinBinding();
     if (!mesh || !skin || mesh->getNumVertices()<=0) return false;
     height=std::numeric_limits<float>::infinity();
-    const int count=mesh->getNumVertices();
+    SkinRegion region(figure,mesh);
     for (int i=0;i<skin->getNumBoneBindings();++i) {
-        auto binding=skin->getBoneBinding(i);
-        auto node=binding?binding->getBone():nullptr;
+        auto *binding=skin->getBoneBinding(i);
+        auto *bone=binding?binding->getBone():nullptr;
+        auto *node=bone;
         while (node && node!=tip) node=node->getNodeParent();
-        if (!node) continue;
-        auto map=binding->getWeights();
-        if (!map || map->getNumWeights()!=count) continue;
-        const auto *weights=map->getWeights();
-        if (!weights) continue;
-        for (int j=0;j<count;++j) {
-            if (weights[j]<13107) continue; // At least 20% influence from this bone.
-            const auto p=mesh->getVertex(j);
-            height=std::min(height,p[1]);
-        }
+        if (node) region.add(bone,13107); // At least 20% influence.
     }
+    for (int index:region.vertices())
+        height=std::min(height,mesh->getVertex(index)[1]);
     return std::isfinite(height);
 }
 

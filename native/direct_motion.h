@@ -8,10 +8,10 @@
 
 namespace direct {
 
-inline QQuaternion worldRotation(DzNode *n) {
-    const auto q=n->getWSRot();
+inline QQuaternion fromDaz(const DzQuat &q) {
     return QQuaternion(q.getW(),-q.getX(),-q.getY(),-q.getZ()).normalized();
 }
+inline QQuaternion worldRotation(DzNode *n) { return fromDaz(n->getWSRot()); }
 
 inline bool editable(DzFloatProperty *p) {
     return p && !p->isAlias() && !p->isLocked()
@@ -32,6 +32,12 @@ inline bool canTurn(DzNode *n) {
         if (!editable(p) || p->getOwner()!=n) return false;
     return true;
 }
+inline bool hasTurnAxis(DzNode *n) {
+    if (!n) return false;
+    for (auto *p:rotations(n))
+        if (editable(p) && p->getOwner()==n) return true;
+    return false;
+}
 inline bool canMove(DzNode *n) {
     if (!n) return false;
     for (auto *p:{n->getXPosControl(),n->getYPosControl(),n->getZPosControl()})
@@ -43,6 +49,39 @@ inline bool turnTo(DzNode *n,const QQuaternion &q) {
     n->setWSRot(DzQuat(-q.x(),-q.y(),-q.z(),q.scalar()));
     return std::abs(QQuaternion::dotProduct(worldRotation(n),q))>.999995f;
 }
+// A hinge often exposes only Bend. Project the requested rotation onto
+// the available local axes, using DAZ's own joint orientation and order.
+// Evaluate candidate angles in memory, never write to locked channels.
+inline bool turnAvailable(DzNode *n,QQuaternion goal) {
+    if (canTurn(n)) return turnTo(n,goal);
+    if (!hasTurnAxis(n)) return false;
+    const auto controls=rotations(n);
+    constexpr double rad=.017453292519943295;
+    DzVec3 angles;
+    for (int j=0;j<3;++j) {
+        if (!controls[j]) return false;
+        angles[j]=controls[j]->getValue()*rad;
+    }
+    const auto target=fromDaz(n->getLocalRot())*worldRotation(n).conjugated()*goal;
+    bool reached=true;
+    for (int j=0;j<3;++j) {
+        auto *p=controls[j];
+        if (!editable(p) || p->getOwner()!=n) continue;
+        const auto local=fromDaz(n->calcLocalRotation(angles));
+        auto test=angles;
+        test[j]+=.1f;
+        auto axis=(fromDaz(n->calcLocalRotation(test))*local.conjugated()).normalized();
+        if (axis.scalar()<0) axis=-axis;
+        auto change=target*local.conjugated();
+        if (change.scalar()<0) change=-change;
+        const auto v=QVector3D::dotProduct(change.vector(),axis.vector().normalized());
+        const double delta=2.*std::atan2(v,change.scalar());
+        if (!writeAngle(p,p->getValue()+delta/rad)) reached=false;
+        angles[j]=p->getValue()*rad;
+    }
+    return reached;
+}
+
 inline bool moveTo(DzNode *n,QVector3D point) {
     if (!canMove(n)) return false;
     n->setWSPos(DzVec3(point.x(),point.y(),point.z()));
@@ -99,16 +138,20 @@ public:
 class EndTurn {
     QPointer<DzBone> tip, forearm;
     QQuaternion start, lower;
-    QVector3D axis;
+    QVector3D axis, wrist;
+    StartValues lowerStart;
 public:
     bool begin(const Chain &chain,bool arm) {
         if (!chain.valid() || !canTurn(chain.tip)) return false;
         tip=chain.tip;
         start=worldRotation(tip);
-        forearm=arm && canTurn(chain.lower) ? chain.lower.data() : nullptr;
+        forearm=arm && hasTurnAxis(chain.lower) ? chain.lower.data() : nullptr;
+        lowerStart.clear();
         if (forearm) {
+            lowerStart.remember(forearm);
             lower=worldRotation(forearm);
-            axis=(position(tip->getWSPos())-position(forearm->getWSPos())).normalized();
+            wrist=position(tip->getWSPos());
+            axis=(wrist-position(forearm->getWSPos())).normalized();
         }
         return true;
     }
@@ -118,9 +161,8 @@ public:
             // actual centreline leaves the wrist position fixed.
             QQuaternion twist(delta.scalar(),axis*QVector3D::dotProduct(axis,delta.vector()));
             if (twist.lengthSquared()<1.e-7f) twist=QQuaternion();
-            const auto before=position(tip->getWSPos());
-            turnTo(forearm,QQuaternion::slerp(QQuaternion(),twist.normalized(),.85f)*lower);
-            if ((position(tip->getWSPos())-before).length()>.01f) turnTo(forearm,lower);
+            turnAvailable(forearm,QQuaternion::slerp(QQuaternion(),twist.normalized(),.85f)*lower);
+            if ((position(tip->getWSPos())-wrist).length()>.01f) lowerStart.restore();
         }
         return turnTo(tip,delta*start);
     }
