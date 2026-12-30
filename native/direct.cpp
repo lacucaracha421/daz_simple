@@ -14,6 +14,7 @@
 #include "direct_pelvis.h"
 #include "direct_contact.h"
 #include "direct_snap.h"
+#include "direct_indent.h"
 #include "direct_camera.h"
 #include "direct_studio_bar.h"
 #include "direct_detail_bar.h"
@@ -83,6 +84,7 @@ class Controls : public QObject {
     PinnedPose pinned;
     FigureMove figure;
     std::unique_ptr<SurfaceSnap> snap;
+    BodyIndent indentation;
     ShoulderFollow shoulder;
     EndTurn endTurn;
     HandShape shape;
@@ -126,6 +128,7 @@ class Controls : public QObject {
             if (keep) held->accept(edit==D::Pad?QStringLiteral("시선 방향"):
                                    edit!=D::None?QStringLiteral("손가락 조작"):QStringLiteral("직접 관절 조작"));
             else held->cancel();
+            indentation.request();
         }
     }
     void invalidate() {
@@ -333,9 +336,12 @@ class Controls : public QObject {
                 hud.message.clear();
                 hud.hovered=-1;
             }
+            indentation.request();
             layer->update();
         }
         if (drag>=0 && !validDrag()) finish(false);
+        if (drag<0 && !detailDrag() && dzApp->getRenderMgr() && !dzApp->getRenderMgr()->isRendering())
+            indentation.sync(rig,layer->hud.enabled && layer->details.indent);
         auto &bar=layer->bar;
         const bool iray=irayView(view);
         const auto output=outputSize(dzApp->getRenderMgr(),view->size(),bar.high);
@@ -370,6 +376,10 @@ class Controls : public QObject {
         auto *mgr=dzApp->getRenderMgr();
         QString name,error;
         if (mgr && available() && view && view->getCamera()) {
+            if (layer->details.indent && indentation.sync(rig,true) && indentation.waiting()) {
+                QTimer::singleShot(33,this,&Controls::renderPng);
+                return;
+            }
             IrayRender render(mgr);
             error=render.save(bar.output,bar.high,bar.transparent,name);
         } else error=QStringLiteral("렌더할 뷰포트 확인");
@@ -424,6 +434,7 @@ class Controls : public QObject {
         auto *mgr=dzApp->getRenderMgr();
         d.simulation=available() && mgr && !mgr->isRendering()?dforce::run(clear):QStringLiteral("DAZ 작업 상태 확인");
         d.busy=false;
+        indentation.request();
         log(d.simulation);
         physicsNotice.start(5500);
         refresh();
@@ -449,6 +460,13 @@ class Controls : public QObject {
         } else if (a==D::Contact) {
             d.contact=!d.contact;
             tell(d.contact?QStringLiteral("표면 접촉 켬 · 바닥과 소품"):QStringLiteral("표면 접촉 끔"));
+        } else if (a==D::Indent) {
+            QScopedValueRollback<bool> guard(changing,true);
+            d.indent=!d.indent;
+            if (!indentation.sync(rig,d.indent)) {
+                d.indent=false;
+                tell(QStringLiteral("인물과 손 관절 확인"));
+            } else tell(d.indent?QStringLiteral("신체 눌림 켬"):QStringLiteral("신체 눌림 끔"));
         } else if (a==D::Simulate || a==D::Clear) {
             physicsNotice.stop();
             d.busy=true;
@@ -481,6 +499,7 @@ class Controls : public QObject {
             }
             if (ok) action.accept(label);
             else action.cancel();
+            indentation.request();
             dzScene->update();
             tell(!ok?(a==D::Camera?QStringLiteral("얼굴 앞쪽에 카메라 배치"):QStringLiteral("관절 잠금 확인"))
                      :label+(limited?QStringLiteral(" · 가동 한계"):QStringLiteral(" 완료")));
@@ -496,7 +515,10 @@ class Controls : public QObject {
         last=local;
         const auto value=layer->detailBar().input(a,local);
         QScopedValueRollback<bool> guard(changing,true);
-        if (!undo) undo=std::make_unique<DzUndoStackHold>();
+        if (!undo) {
+            indentation.suspend();
+            undo=std::make_unique<DzUndoStackHold>();
+        }
         bool limited=false;
         const bool ok=a==D::Pad?Gaze(rig).manual(value,limited):
             FingerPose(hands[d.side],d.digit).apply(FingerEdit(int(a)-int(D::Curl)),float(value.x()),limited);
@@ -546,6 +568,7 @@ class Controls : public QObject {
         }
         if (ok) action.accept(label);
         else action.cancel();
+        indentation.request();
         dzScene->update();
         markers();
         changing=false;
@@ -674,7 +697,10 @@ class Controls : public QObject {
             if (!frozen.pull(tip,offset,depth,target)) { finish(false); return; }
         } else wheelAngle=std::clamp(wheelAngle+ticks*4.f,-360.f,360.f);
         changing=true;
-        if (!undo) undo=std::make_unique<DzUndoStackHold>();
+        if (!undo) {
+            indentation.suspend();
+            undo=std::make_unique<DzUndoStackHold>();
+        }
         auto apply=[&](QVector3D point) {
             if (whole) return turning?figure.rotate(frozen.turn(offset,wheelAngle)):figure.translate(point);
             if (drag==PinnedPose::Handle || drag==UpperBody::Torso)
@@ -918,6 +944,10 @@ class Controls : public QObject {
         if (toggleRect(view->size()).contains(local)) {
             if (shift || control || fingers || right || middle) return false;
             hud.enabled=!hud.enabled;
+            if (!hud.enabled) {
+                layer->details.indent=false;
+                indentation.sync(rig,false);
+            }
             toolChanged=true;
             hud.hovered=-1;
             refresh();
@@ -955,6 +985,8 @@ public:
             if (layer) { layer->bar.status.clear(); layer->update(); }
         });
         connect(dzScene,&DzScene::sceneClearStarting,this,[this]{
+            if (layer) layer->details.indent=false;
+            indentation.clear();
             studio.forget();
             physicsNotice.stop();
             physicsCheck.invalidate();
@@ -972,7 +1004,12 @@ public:
         QObject::connect(dzScene,&DzScene::nodeAdded,this,&Controls::invalidate);
         QObject::connect(dzScene,&DzScene::aboutToRemoveNode,this,&Controls::invalidate);
         QObject::connect(dzScene,&DzScene::sceneCleared,this,&Controls::invalidate);
-        QObject::connect(dzScene,&DzScene::currentTimeChanged,this,[this]{finish(false);});
+        QObject::connect(dzScene,&DzScene::currentTimeChanged,this,[this]{
+            finish(false);
+            indentation.request();
+        });
+        if (auto *mgr=dzApp->getRenderMgr())
+            connect(mgr,&DzRenderMgr::renderFinished,this,[this]{ indentation.request(); });
         qApp->installEventFilter(this);
         timer.start(33);
     }
@@ -980,6 +1017,7 @@ public:
         timer.stop();
         qApp->removeEventFilter(this);
         finish(false);
+        indentation.clear();
         delete layer.data();
     }
 };
@@ -1013,5 +1051,5 @@ public:
 using DirectPosePlugin = direct::Plugin;
 DZ_CUSTOM_PLUGIN_DEFINITION(DirectPosePlugin);
 DZ_PLUGIN_AUTHOR("DAZ Quick");
-DZ_PLUGIN_VERSION(2,7,0,0);
-DZ_PLUGIN_DESCRIPTION(QStringLiteral("Pose figures, fingers and eyes, snap to surfaces, simulate with dForce, navigate the camera and render PNGs with NVIDIA Iray."));
+DZ_PLUGIN_VERSION(2,8,0,0);
+DZ_PLUGIN_DESCRIPTION(QStringLiteral("Pose figures, fingers and eyes, indent skin and clothing, snap to surfaces, simulate with dForce, navigate the camera and render PNGs with NVIDIA Iray."));

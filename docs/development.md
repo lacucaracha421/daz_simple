@@ -30,6 +30,7 @@ Windows의 PowerShell 7에서 `V:\tools\daz-quick`을 작업 폴더로 사용한
 | 스튜디오 막대와 입력 | [direct_studio_bar.h](../native/direct_studio_bar.h), [direct.cpp](../native/direct.cpp) |
 | 손가락·시선·물리 막대와 입력 | [direct_detail_bar.h](../native/direct_detail_bar.h), [direct.cpp](../native/direct.cpp) |
 | 드래그 중 소품 윗면 탐색과 접촉 보정 | [direct_surfaces.h](../native/direct_surfaces.h), [direct_snap.h](../native/direct_snap.h) |
+| 신체 눌림 대상, 월드 좌표 변형과 침투 깊이 | [direct_indent.h](../native/direct_indent.h), [direct_pressure.h](../native/direct_pressure.h), [direct_skin.h](../native/direct_skin.h) |
 | dForce 대상 판별과 실행, Iray와 공유하는 임시 설정 | [direct_dforce.h](../native/direct_dforce.h), [direct_settings.h](../native/direct_settings.h) |
 | 손가락별 굽힘·벌림과 복사 | [direct_fingers.h](../native/direct_fingers.h), [direct_hand.h](../native/direct_hand.h) |
 | 눈 관절 연결과 카메라 보기 | [direct_rig.h](../native/direct_rig.h), [direct_gaze.h](../native/direct_gaze.h), [direct_motion.h](../native/direct_motion.h) |
@@ -152,6 +153,16 @@ Start-Process -FilePath (Join-Path $homeDir 'DAZStudio.exe') -WorkingDirectory $
 3. **전체**로 인물을 내린 뒤 양발을 고정한다. **골반**으로 바꿔 아래로 끌면서 휠로 좌판 쪽으로 옮긴다. 좌판과 등받이가 같은 소품에서도 좌판에 닿는지, 옆으로 밀 때 모서리를 뚫거나 발이 움직이지 않는지 검사한다.
 4. 촘촘히 나눈 천의 일부가 탁자 밖으로 나오게 놓는다. DAZ의 `DzAddDForceModifierDynamicSurfaceAction`으로 동적 표면을 추가한다. 첫 실행에서 DAZ가 장치용 커널 준비를 요청하면 준비가 끝난 뒤 결과를 확인한다. **시뮬레이션 실행** 전후로 천의 전체 정점을 읽어 상판 위 간격과 가장자리의 처짐을 측정한다.
 5. **시뮬레이션 초기화** 뒤 모든 정점을 계산 전과 대조한다. 두 명령 전후로 현재 시각, 활성 엔진, 설정값과 키 수, 인물과 뼈의 변환값, 실행 취소와 다시 실행 기록이 같은지 확인한다. 다시 실행할 항목을 미리 남겨 두고 실제로 복원되는지도 검사한다.
+
+### 신체 눌림 검증
+
+[신체 눌림](pose.md#신체-눌림)은 스키닝이 끝난 뒤 `DzWSModifier`로 월드 좌표에 적용한다. 눌림을 잠시 해제하고 메인 스레드에서 인물과 의상의 `finalize()`를 호출한다. 의상에서 메시 평활화가 켜져 있으면 완료 신호를 최대 0.5초 기다린다. `apply()`에서는 미리 구한 접촉 정보만 사용한다. 여기서 장면을 갱신하거나 다른 메시를 불러오면 평가가 중첩될 수 있다.
+
+1. [실험 창](#lab)에서 **신체 눌림**이 꺼져 있는지 확인한다. 타샤의 손을 몸에서 떼고 손목과 팔꿈치를 굽힌다. 스위치를 켜고 끌 때 움직인 정점이 없어야 한다.
+2. 뷰포트에서 손가락을 옷과 뺨에 각각 대고 같은 자세에서 스위치를 끈 상태, 켠 상태, 다시 끈 상태의 월드 좌표를 읽는다. 최대 이동량과 영향을 받은 부위를 기록한다. 손과 같은 쪽 아래팔은 움직이지 않아야 한다. 다시 끄면 모든 정점의 부동소수점 값이 비트 단위로 일치해야 한다.
+3. Genesis 9에 몸을 따라가는 의상을 입히고 본체와 옷을 따로 측정한다. 손과 옷 사이, 옷과 피부 사이의 겹침을 확인한다. 다른 인물을 선택하면 이전 인물이 복원되고 의상을 선택하면 원래 인물에 다시 적용돼야 한다.
+4. 손목·손가락을 끌고 `F`·`G`·`H`·`M`을 사용한다. 자동으로 갱신된 결과를 같은 자세에서 다시 켠 결과와 대조한다. `Esc`, `Ctrl+Z`, `Ctrl+Y` 전후에 뼈의 로컬 값과 월드 변환, 실행 취소와 다시 실행 항목을 비교한다. **직접 조작**을 끄거나 장면을 비운 뒤에는 `DirectPoseBodyIndent`가 남지 않아야 한다.
+5. [PNG 렌더](#스튜디오와-png-검증)로 구도와 조명이 같은 두 장을 출력한다. 손끝이 옷에 묻히거나 피부가 옷을 뚫는 곳이 없는지 살핀다. Iray 렌더 뒤에도 뷰포트의 세분화 단계와 정점 좌표를 다시 확인한다.
 
 ### 손가락과 시선 검증
 

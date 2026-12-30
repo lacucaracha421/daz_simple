@@ -7,7 +7,7 @@ namespace direct {
 enum class DetailAction {
     None, Surface, Hand, Left, Right, Thumb, Index, Middle, Ring, Pinky,
     Curl, Spread, Fine, Mirror, Reset, Eyes, Camera, Forward, Pad,
-    Physics, Contact, Simulate, Clear
+    Physics, Contact, Indent, Simulate, Clear
 };
 
 struct DetailHud {
@@ -15,7 +15,7 @@ struct DetailHud {
     A hot=A::None,pressed=A::None;
     bool handOpen=false,eyesOpen=false,physicsOpen=false;
     A preferred=A::Hand;
-    bool contact=false,busy=false;
+    bool contact=false,indent=false,busy=false;
     QString simulation;
     int side=0,digit=1;
     std::array<bool,2> hands{};
@@ -53,7 +53,11 @@ public:
         if (studio.isEmpty() || y+32>bottom) return;
         const bool pose=actor && y+70<=bottom;
         const bool showPhysics=!pose || y+108<=bottom;
-        qreal room=bottom-y-(pose?70:0)-(showPhysics?(pose?38:32):0);
+        // A second row is optional. Reserve room for both simulation
+        // buttons before using it, even while the section is collapsed.
+        const bool stacked=w<244 && y+(pose?198:122)<=bottom;
+        const int header=stacked?62:32;
+        qreal room=bottom-y-(pose?70:0)-(showPhysics?header+(pose?6:0):0);
         bool fingers=false,gaze=false,simulation=false;
         auto reserve=[&](A a) {
             if (a==A::Hand && pose && d.handOpen && room>=154) { fingers=true; room-=154; }
@@ -65,12 +69,20 @@ public:
         // Simulate is scene-wide. Keep it accessible with a prop selected.
         if (showPhysics) {
             const qreal top=y+(pose?76:0)+(fingers?154:0)+(gaze?104:0);
-            physics={x,top,w,simulation?92.:32.};
-            area(A::Physics)={x,top,w-103,32};
-            area(A::Contact)={x+w-103,top,103,32};
+            physics={x,top,w,qreal(header+(simulation?60:0))};
+            if (stacked) {
+                area(A::Physics)={x,top,w,32};
+                area(A::Contact)={x,top+32,w/2,30};
+                area(A::Indent)={x+w/2,top+32,w/2,30};
+            } else {
+                const qreal side=w<244?78:80;
+                area(A::Physics)={x,top,w-2*side,32};
+                area(A::Contact)={x+w-2*side,top,side,32};
+                area(A::Indent)={x+w-side,top,side,32};
+            }
             if (simulation) {
-                area(A::Simulate)={x+6,top+34,w/2-7,29};
-                area(A::Clear)={x+w/2+1,top+34,w/2-7,29};
+                area(A::Simulate)={x+6,top+header+2,w/2-7,29};
+                area(A::Clear)={x+w/2+1,top+header+2,w/2-7,29};
             }
         }
         if (!pose) return;
@@ -94,7 +106,7 @@ public:
     }
     bool handExpanded() const { return hand.height()>32; }
     bool eyesExpanded() const { return eyes.height()>32; }
-    bool physicsExpanded() const { return physics.height()>32; }
+    bool physicsExpanded() const { return !area(A::Simulate).isEmpty(); }
     A hit(QPointF pt) const {
         if (!hand.contains(pt) && !eyes.contains(pt) && !physics.contains(pt)) return A::None;
         for (int i=int(A::Hand);i<=int(A::Clear);++i) {
@@ -136,7 +148,7 @@ public:
             if (open) arrow<<c+QPointF(-4,-2)<<c+QPointF(0,2)<<c+QPointF(4,-2);
             else arrow<<c+QPointF(-2,-4)<<c+QPointF(2,0)<<c+QPointF(-2,4);
             p.drawPolyline(arrow);
-            label(p,r.adjusted(26,0,0,0),title,text(),true);
+            label(p,r.adjusted(a==A::Physics?22:26,0,0,0),title,text(),true);
         };
         auto button=[&](A a,const QString &title,bool selected=false,bool raised=false) {
             const bool hot=d.hot==a && d.enabled(a);
@@ -154,20 +166,25 @@ public:
         };
         if (!physics.isEmpty()) {
             box(p,physics);
-            header(A::Physics,QStringLiteral("물리 · 접촉"),physicsExpanded());
-            const auto toggle=area(A::Contact);
-            if (d.hot==A::Contact) fill(toggle.adjusted(2,2,-2,-2),tile);
-            label(p,toggle.adjusted(9,0,-34,0),QStringLiteral("표면 접촉"),d.contact?leftSide():muted(),d.contact);
-            const auto c=QPointF(toggle.right()-21,toggle.center().y());
-            p.setPen(Qt::NoPen);
-            p.setBrush(d.contact?leftSide():QColor(88,102,117));
-            p.drawRoundedRect(QRectF(c.x()-11,c.y()-6,22,12),6,6);
-            p.setBrush(d.contact?surface():text());
-            p.drawEllipse(c+QPointF(d.contact?5:-5,0),4,4);
+            header(A::Physics,area(A::Physics).width()<84?QStringLiteral("물리"):QStringLiteral("물리 · 접촉"),physicsExpanded());
+            auto toggle=[&](A action,const QString &title,bool on) {
+                const auto r=area(action);
+                const bool compact=r.width()<80;
+                if (d.hot==action) fill(r.adjusted(1,2,-1,-2),tile);
+                const auto c=QPointF(r.right()-(compact?12:15),r.center().y());
+                label(p,r.adjusted(r.width()>90?10:2,0,compact?-22:-24,0),title,on?leftSide():muted(),on);
+                p.setPen(Qt::NoPen);
+                p.setBrush(on?leftSide():QColor(88,102,117));
+                p.drawRoundedRect(QRectF(c.x()-9,c.y()-5,18,10),5,5);
+                p.setBrush(on?surface():text());
+                p.drawEllipse(c+QPointF(on?4:-4,0),3.5,3.5);
+            };
+            toggle(A::Contact,QStringLiteral("표면 접촉"),d.contact);
+            toggle(A::Indent,QStringLiteral("신체 눌림"),d.indent);
             if (physicsExpanded()) {
                 button(A::Simulate,QStringLiteral("시뮬레이션 실행"),false,true);
                 button(A::Clear,physics.width()>=232?QStringLiteral("시뮬레이션 초기화"):QStringLiteral("초기화"),false,true);
-                label(p,physics.adjusted(10,65,-8,-4),d.simulation,d.busy?leftSide():muted());
+                label(p,physics.adjusted(10,physics.height()-27,-8,-4),d.simulation,d.busy?leftSide():muted());
             }
         }
         if (hand.isEmpty()) { p.restore(); return; }
