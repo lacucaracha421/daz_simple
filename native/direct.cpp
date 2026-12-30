@@ -64,7 +64,7 @@ class Controls : public QObject {
     QHash<DzSkeleton*,unsigned> actorPins;
     QTimer notice;
     std::unique_ptr<DzUndoStackHold> undo;
-    QPointF press, last, tangent;
+    QPointF last, travel, tangent;
     QVector3D tip;
     float depth = 0, reach = 0, wheelAngle = 0;
     bool turning=false, whole=false;
@@ -81,6 +81,7 @@ class Controls : public QObject {
         if (layer) {
             layer->hud.dragging = layer->hud.hovered = -1;
             layer->hud.rotating = layer->hud.showAxes = layer->hud.shaping = false;
+            layer->hud.fine=false;
             layer->hud.readout.clear();
             layer->hud.limited = false;
             layer->update();
@@ -333,7 +334,8 @@ class Controls : public QObject {
             reach=(mid-root).length()+(tip-mid).length();
             if (id<2 && !turning && !fingers) shoulder.begin(c,reach);
         }
-        press=last=local;
+        last=local;
+        travel={};
         depth=wheelAngle=0;
         drag=id;
         hud.dragging=id;
@@ -364,15 +366,21 @@ class Controls : public QObject {
         if ((pins & (1u<<(drag%4))) && canTurn(c.tip) && !turnTo(c.tip,orientation)) reached=false;
         return reached;
     }
-    void move(QPointF local,float ticks=0) {
+    void move(QPointF local,Qt::KeyboardModifiers mods,float ticks=0) {
         if (drag<0 || changing) return;
         if (!available() || !view || !validDrag()) {
             finish(false);
             return;
         }
         if (ticks==0 && QLineF(local,last).length()<.1) return;
+        // Ctrl before press toggles a pin. After press it slows only new
+        // input, so entering or leaving precision mode never jumps the pose.
+        auto &hud=layer->hud;
+        hud.fine=!hud.shaping && mods.testFlag(Qt::ControlModifier);
+        travel+=(local-last)*(hud.fine?.1:1.);
         last=local;
-        const QPointF offset=local-press;
+        if (hud.fine) ticks*=.1f;
+        const QPointF offset=travel;
         QVector3D target=tip;
         const bool translating=!turning && !layer->hud.shaping && (drag<4 || drag==PinnedPose::Handle);
         if (translating) {
@@ -387,12 +395,12 @@ class Controls : public QObject {
             reached=pinned.apply(target,offset,wheelAngle);
         else if (drag==UpperBody::Head) reached=body.apply(offset,wheelAngle);
         else reached=moveLimb(target,offset);
-        auto &hud=layer->hud;
         hud.limited=!reached;
         if (translating) {
             auto node=drag<4?rig.limbs[drag].tip:rig.hip;
+            const int decimals=hud.fine?2:1;
             hud.readout=QStringLiteral("높이 %1 cm · 깊이 변화 %2 cm")
-                .arg(node->getWSPos()[1],0,'f',1).arg(depth,0,'f',1);
+                .arg(node->getWSPos()[1],0,'f',decimals).arg(depth,0,'f',decimals);
         } else if (hud.shaping) {
             hud.readout=QStringLiteral("휠 엄지 굽힘 · Esc 취소");
         } else if (turning && drag>=4 && drag<8) {
@@ -425,7 +433,7 @@ class Controls : public QObject {
             }
             if (type==QEvent::Wheel) {
                 auto wheel=static_cast<QWheelEvent*>(e);
-                if (drag<4 || drag>=UpperBody::Torso) move(last,wheel->angleDelta().y()/120.f);
+                if (drag<4 || drag>=UpperBody::Torso) move(last,wheel->modifiers(),wheel->angleDelta().y()/120.f);
                 e->accept();
                 return true;
             }
@@ -455,10 +463,10 @@ class Controls : public QObject {
         const QPointF local=view->mapFromGlobal(mouse->globalPosition());
         if (drag>=0) {
             if (type==QEvent::MouseMove) {
-                if (mouse->buttons() & Qt::LeftButton) move(local);
+                if (mouse->buttons() & Qt::LeftButton) move(local,mouse->modifiers());
                 else finish(false);
             } else if (type==QEvent::MouseButtonRelease && mouse->button()==Qt::LeftButton) {
-                move(local);
+                move(local,mouse->modifiers());
                 finish(true);
             } else if (type==QEvent::MouseButtonPress && mouse->button()==Qt::RightButton)
                 finish(false);
@@ -566,5 +574,5 @@ public:
 using DirectPosePlugin = direct::Plugin;
 DZ_CUSTOM_PLUGIN_DEFINITION(DirectPosePlugin);
 DZ_PLUGIN_AUTHOR("DAZ Quick");
-DZ_PLUGIN_VERSION(2,2,0,0);
+DZ_PLUGIN_VERSION(2,3,0,0);
 DZ_PLUGIN_DESCRIPTION(QStringLiteral("Pose figures with viewport handles, independent anchors and surface controls."));

@@ -36,7 +36,7 @@ struct Hud {
     int dragging = -1;
     bool enabled = true;
     bool limited = false;
-    bool rotating = false, shaping = false;
+    bool rotating = false, shaping = false, fine = false;
     bool figure = false;
     bool hasHip = false;
     unsigned pins = 0x0c;
@@ -291,13 +291,14 @@ inline void info(QPainter &p,const QSize &size,const QRectF &toggle,const Hud &h
     else if (hud.markers.isEmpty()) hint=QStringLiteral("화면 안에 조작점 없음");
     else if (hud.dragging>=0) {
         title+=QStringLiteral(" · ")+(isHip(id)&&hud.figure?QStringLiteral("인물 전체"):name(id));
+        if (hud.fine) title+=QStringLiteral(" · 미세 조절");
         if (hud.shaping) hint=QStringLiteral("상하 손가락 굽힘 · 좌우 벌리기");
         else if (hud.rotating && id<8 && !isEndpoint(id))
             hint=QStringLiteral("상하 굽힘 · Esc 취소");
         else if (hud.rotating && isHip(id) && !hud.figure)
             hint=QStringLiteral("앞뒤·좌우 기울기 · 휠 비틀기");
         else if (hud.rotating) hint=QStringLiteral("상하·좌우 회전 · 휠 화면 축 회전");
-        else if (isHip(id) || isEndpoint(id)) hint=QStringLiteral("휠 깊이 · Esc 취소");
+        else if (isHip(id) || isEndpoint(id)) hint=QStringLiteral("휠 깊이 · Ctrl 미세 조절 · Esc 취소");
         else if (isCentral(id)) hint=centralWheel(id)+QStringLiteral(" · Esc 취소");
         else hint=QStringLiteral("굽힘 방향 · Esc 취소");
         extra=hud.readout;
@@ -310,9 +311,8 @@ inline void info(QPainter &p,const QSize &size,const QRectF &toggle,const Hud &h
     } else if (validId(id)) {
         hint=isEndpoint(id)?QStringLiteral("이동 · Shift 회전 · 우클릭 옵션")
                            :QStringLiteral("방향 · Shift 굽힘 · 우클릭 옵션");
-        extra=(hud.pins & (1u<<id))?QStringLiteral("Ctrl 해제"):QStringLiteral("Ctrl 고정");
+        extra=(hud.pins & (1u<<id))?QStringLiteral("Ctrl+클릭 해제"):QStringLiteral("Ctrl+클릭 고정");
         if (id<2) extra+=QStringLiteral(" · Ctrl+Shift 손가락");
-        else extra+=QStringLiteral(" · 우클릭 옵션");
     } else {
         hint=QStringLiteral("끌어서 조작 · Shift 회전 · 우클릭 옵션");
         extra=pinSummary(hud);
