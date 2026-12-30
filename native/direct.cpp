@@ -59,6 +59,7 @@ class Controls : public QObject {
     FigureMove figure;
     ShoulderFollow shoulder;
     EndTurn endTurn;
+    HandShape shape;
     QQuaternion orientation;
     QHash<DzSkeleton*,unsigned> actorPins;
     QTimer notice;
@@ -79,7 +80,7 @@ class Controls : public QObject {
         drag = -1;
         if (layer) {
             layer->hud.dragging = layer->hud.hovered = -1;
-            layer->hud.rotating = layer->hud.showAxes = false;
+            layer->hud.rotating = layer->hud.showAxes = layer->hud.shaping = false;
             layer->hud.readout.clear();
             layer->hud.limited = false;
             layer->update();
@@ -220,7 +221,7 @@ class Controls : public QObject {
         markers();
         if (!layer->isVisible()) layer->show();
     }
-    enum class Option { Pin, Level, Floor, Mirror, Figure };
+    enum class Option { Pin, Level, Floor, Flatten, Mirror, Figure };
     void tell(const QString &message) {
         layer->hud.message=message;
         notice.start(2200);
@@ -256,9 +257,13 @@ class Controls : public QObject {
         } else if (option==Option::Level && id<4) {
             label=QStringLiteral("수평 맞춤");
             ok=levelEnd(rig.limbs[id],id,limited);
+        } else if (option==Option::Flatten && id<2) {
+            label=QStringLiteral("손가락까지 수평 맞춤");
+            ok=PalmContact().align(rig.limbs[id],id,limited);
         } else if (option==Option::Mirror && id<8) {
             label=QStringLiteral("반대편에 복사");
             ok=mirrorLimb(rig,limb,limited);
+            if (ok && limb<2) mirrorFingers(rig,limb,limited);
         }
         if (ok) action.accept(label);
         else action.cancel();
@@ -286,6 +291,7 @@ class Controls : public QObject {
             if (id<4) {
                 item(id<2?QStringLiteral("손바닥 수평 맞춤\tF"):QStringLiteral("발바닥 수평 맞춤\tF"),Option::Level);
                 item(QStringLiteral("바닥에 놓기\tG"),Option::Floor);
+                if (id<2) item(QStringLiteral("손가락까지 수평 맞춤\tH"),Option::Flatten);
             }
             if (rig.limbs[(id%4)^1].valid()) {
                 options->addSeparator();
@@ -294,7 +300,7 @@ class Controls : public QObject {
         }
         options->popup(global);
     }
-    bool start(int id,QPointF local,bool shift) {
+    bool start(int id,QPointF local,bool shift,bool fingers) {
         frozen=camera;
         auto &hud=layer->hud;
         turning=shift;
@@ -315,7 +321,9 @@ class Controls : public QObject {
         } else {
             auto &c=rig.limbs[id%4];
             if (!c.valid()) return false;
-            if (turning && id<4) {
+            if (fingers) {
+                if (!shape.begin(c,id)) return false;
+            } else if (turning && id<4) {
                 if (!endTurn.begin(c,id<2)) return false;
             } else if (!solver.begin(c.upper,c.lower,c.tip,id%4>=2)) return false;
             tip=position(c.tip->getWSPos());
@@ -323,7 +331,7 @@ class Controls : public QObject {
             const auto root=position(c.upper->getWSPos()),mid=position(c.lower->getWSPos());
             tangent=frozen.tangent(root,mid,tip,id%2);
             reach=(mid-root).length()+(tip-mid).length();
-            if (id<2 && !turning) shoulder.begin(c,reach);
+            if (id<2 && !turning && !fingers) shoulder.begin(c,reach);
         }
         press=last=local;
         depth=wheelAngle=0;
@@ -331,6 +339,7 @@ class Controls : public QObject {
         hud.dragging=id;
         hud.message.clear();
         hud.rotating=turning;
+        hud.shaping=fingers;
         hud.showAxes=turning && (id<4 || id==PinnedPose::Handle);
         hud.limited=false;
         layer->update();
@@ -340,6 +349,7 @@ class Controls : public QObject {
     bool moveLimb(QVector3D target,QPointF offset) {
         const auto &c=rig.limbs[drag%4];
         const unsigned pins=layer->hud.pins;
+        if (layer->hud.shaping) return shape.apply(offset,wheelAngle);
         if (turning && drag<4) return endTurn.apply(frozen.turn(offset,wheelAngle));
         bool reached;
         if (drag>=4) {
@@ -364,7 +374,7 @@ class Controls : public QObject {
         last=local;
         const QPointF offset=local-press;
         QVector3D target=tip;
-        const bool translating=!turning && (drag<4 || drag==PinnedPose::Handle);
+        const bool translating=!turning && !layer->hud.shaping && (drag<4 || drag==PinnedPose::Handle);
         if (translating) {
             depth=std::clamp(depth+ticks*3.5f,-reach*2.f,reach*2.f);
             if (!frozen.pull(tip,offset,depth,target)) { finish(false); return; }
@@ -383,6 +393,8 @@ class Controls : public QObject {
             auto node=drag<4?rig.limbs[drag].tip:rig.hip;
             hud.readout=QStringLiteral("높이 %1 cm · 깊이 변화 %2 cm")
                 .arg(node->getWSPos()[1],0,'f',1).arg(depth,0,'f',1);
+        } else if (hud.shaping) {
+            hud.readout=QStringLiteral("휠 엄지 굽힘 · Esc 취소");
         } else if (turning && drag>=4 && drag<8) {
             hud.readout=QStringLiteral("굽힘 변화 %1°").arg(offset.y()*.55,0,'f',1);
         } else if (turning) {
@@ -426,11 +438,12 @@ class Controls : public QObject {
             const bool level=key->key()==Qt::Key_F && id>=0 && id<4;
             const bool floor=key->key()==Qt::Key_G && ((id>=0 && id<4) || id==PinnedPose::Handle);
             const bool mirror=key->key()==Qt::Key_M && id>=0 && id<8;
+            const bool flatten=key->key()==Qt::Key_H && id>=0 && id<2;
             auto focus=QApplication::focusWidget();
-            if ((level || floor || mirror) && key->modifiers()==Qt::NoModifier
+            if ((level || floor || mirror || flatten) && key->modifiers()==Qt::NoModifier
                 && (watched==view || !focus || focus==view || view->isAncestorOf(focus))) {
                 if (type==QEvent::KeyPress && !key->isAutoRepeat())
-                    command(level?Option::Level:floor?Option::Floor:Option::Mirror,id);
+                    command(level?Option::Level:floor?Option::Floor:flatten?Option::Flatten:Option::Mirror,id);
                 e->accept();
                 return true;
             }
@@ -461,9 +474,10 @@ class Controls : public QObject {
         }
         const bool shift=mouse->modifiers()==Qt::ShiftModifier;
         const bool control=mouse->modifiers()==Qt::ControlModifier;
+        const bool fingers=mouse->modifiers()==(Qt::ShiftModifier|Qt::ControlModifier);
         const bool right=mouse->button()==Qt::RightButton;
         if ((!right && mouse->button()!=Qt::LeftButton)
-            || (!shift && !control && mouse->modifiers()!=Qt::NoModifier)
+            || (!shift && !control && !fingers && mouse->modifiers()!=Qt::NoModifier)
             || !QRectF(view->rect()).contains(local) || !available()) return false;
         if (auto widget=qobject_cast<QWidget*>(watched)) {
             if (widget!=view && !view->isAncestorOf(widget)) return false;
@@ -473,7 +487,7 @@ class Controls : public QObject {
             if (window!=view->window()->windowHandle()) return false;
         } else return false;
         if (toggleRect(view->size()).contains(local)) {
-            if (shift || control || right) return false;
+            if (shift || control || fingers || right) return false;
             hud.enabled=!hud.enabled;
             toolChanged=true;
             hud.hovered=-1;
@@ -484,14 +498,15 @@ class Controls : public QObject {
             refresh();
             const int id=pick(hud,local);
             const auto area=detail::modeArea(toggleRect(view->size()),view->size());
-            if (hud.hasHip && area.contains(local) && !right && !control && !shift) {
+            if (fingers && (right || id<0 || id>1)) return false;
+            if (hud.hasHip && area.contains(local) && !right && !control && !shift && !fingers) {
                 if (hud.figure!=(local.x()>=area.center().x())) command(Option::Figure,PinnedPose::Handle);
             } else if (id<0) return false;
             else if (right && !control && !shift && (id<8 || id==PinnedPose::Handle))
                 menu(id,mouse->globalPosition().toPoint());
             else if (control && !right && id<8) command(Option::Pin,id);
             else if (control || right || (shift && id>=8 && id!=PinnedPose::Handle)) return false;
-            else if (!start(id,local,shift)) tell(QStringLiteral("조작 불가 · 관절 잠금 확인"));
+            else if (!start(id,local,shift,fingers)) tell(QStringLiteral("조작 불가 · 관절 잠금 확인"));
         }
         e->accept();
         return true;
@@ -551,5 +566,5 @@ public:
 using DirectPosePlugin = direct::Plugin;
 DZ_CUSTOM_PLUGIN_DEFINITION(DirectPosePlugin);
 DZ_PLUGIN_AUTHOR("DAZ Quick");
-DZ_PLUGIN_VERSION(2,0,0,0);
+DZ_PLUGIN_VERSION(2,1,0,0);
 DZ_PLUGIN_DESCRIPTION(QStringLiteral("Pose figures with viewport handles, independent anchors and surface controls."));

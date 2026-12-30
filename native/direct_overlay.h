@@ -36,7 +36,7 @@ struct Hud {
     int dragging = -1;
     bool enabled = true;
     bool limited = false;
-    bool rotating = false;
+    bool rotating = false, shaping = false;
     bool figure = false;
     bool hasHip = false;
     unsigned pins = 0x0c;
@@ -255,8 +255,12 @@ inline void modeSwitch(QPainter &p,const QRectF &area,bool figure) {
 inline QString pinSummary(const Hud &hud) {
     if (hud.figure) return QStringLiteral("이중 원으로 인물 전체 이동");
     QStringList parts;
-    for (int i=0;i<8;++i)
-        if (hud.pins & (1u<<i)) parts<<name(i).remove(' ');
+    for (int i=0;i<8;++i) {
+        if (!(hud.pins & (1u<<i))) continue;
+        auto part=name(i).remove(' ');
+        if (i<4) part.chop(1);
+        parts<<part;
+    }
     if (parts.isEmpty()) return QStringLiteral("고정 없음");
     return QStringLiteral("고정  ")+parts.join(QStringLiteral(" · "));
 }
@@ -287,7 +291,8 @@ inline void info(QPainter &p,const QSize &size,const QRectF &toggle,const Hud &h
     else if (hud.markers.isEmpty()) hint=QStringLiteral("화면 안에 조작점 없음");
     else if (hud.dragging>=0) {
         title+=QStringLiteral(" · ")+(isHip(id)&&hud.figure?QStringLiteral("인물 전체"):name(id));
-        if (hud.rotating && id<8 && !isEndpoint(id))
+        if (hud.shaping) hint=QStringLiteral("상하 손가락 굽힘 · 좌우 벌리기");
+        else if (hud.rotating && id<8 && !isEndpoint(id))
             hint=QStringLiteral("상하 굽힘 · Esc 취소");
         else if (hud.rotating && isHip(id) && !hud.figure)
             hint=QStringLiteral("앞뒤·좌우 기울기 · 휠 비틀기");
@@ -305,8 +310,9 @@ inline void info(QPainter &p,const QSize &size,const QRectF &toggle,const Hud &h
     } else if (validId(id)) {
         hint=isEndpoint(id)?QStringLiteral("이동 · Shift 회전 · 우클릭 옵션")
                            :QStringLiteral("방향 · Shift 굽힘 · 우클릭 옵션");
-        extra=(hud.pins & (1u<<id))?QStringLiteral("Ctrl+클릭 고정 해제")
-                                  :QStringLiteral("Ctrl+클릭 위치 고정");
+        extra=(hud.pins & (1u<<id))?QStringLiteral("Ctrl 해제"):QStringLiteral("Ctrl 고정");
+        if (id<2) extra+=QStringLiteral(" · Ctrl+Shift 손가락");
+        else extra+=QStringLiteral(" · 우클릭 옵션");
     } else {
         hint=QStringLiteral("끌어서 조작 · Shift 회전 · 우클릭 옵션");
         extra=pinSummary(hud);

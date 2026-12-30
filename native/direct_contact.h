@@ -1,5 +1,5 @@
 #pragma once
-#include "direct_motion.h"
+#include "direct_hand.h"
 #include "dzbox3.h"
 #include "dzfigure.h"
 #include "dzobject.h"
@@ -85,18 +85,9 @@ inline bool levelEnd(const Chain &c,int index,bool &limited) {
         // Remove tilt while retaining the shoe's heading in its bind pose.
         normal=worldRotation(c.tip).rotatedVector(up);
     } else {
-        DzBone *first=nullptr,*last=nullptr;
-        for (auto node:c.tip->getNodeChildren(true)) {
-            auto b=qobject_cast<DzBone*>(node);
-            if (!b || b->getSkeleton()!=c.tip->getSkeleton()) continue;
-            auto key=b->getName().toLower().remove('_').remove('.').remove('-');
-            if (key.endsWith("index1") || key.endsWith("index01")) first=b;
-            if (key.endsWith("pinky1") || key.endsWith("pinky01") || key.endsWith("little1")) last=b;
-        }
-        if (!first || !last) return false;
-        const auto wrist=position(c.tip->getWSPos());
-        const auto a=position(first->getWSPos())-wrist,b=position(last->getWSPos())-wrist;
-        normal=QVector3D::crossProduct(a,b).normalized()*(index==0?1.f:-1.f);
+        Hand hand;
+        QVector3D forward;
+        if (!hand.bind(c,index) || !hand.frame(normal,forward)) return false;
     }
     if (normal.isNull()) return false;
     limited=!turn.apply(QQuaternion::rotationTo(normal,up));
