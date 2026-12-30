@@ -14,10 +14,13 @@
 #include "direct_pelvis.h"
 #include "direct_contact.h"
 #include "direct_camera.h"
+#include "direct_studio_bar.h"
 #include <QMenu>
 #include <QApplication>
+#include <QElapsedTimer>
 #include <QKeyEvent>
 #include <QMouseEvent>
+#include <QProgressBar>
 #include <QScopedValueRollback>
 #include <QTimer>
 #include <QWindow>
@@ -29,6 +32,7 @@ static void log(const QString &s) { dzApp->writeToLog(QStringLiteral("DirectPose
 class Overlay : public QWidget {
 public:
     Hud hud;
+    StudioHud bar;
     explicit Overlay(QWidget *owner) : QWidget(owner, Qt::Tool | Qt::FramelessWindowHint |
         Qt::WindowDoesNotAcceptFocus | Qt::WindowTransparentForInput | Qt::NoDropShadowWindowHint) {
         setObjectName("DirectPoseOverlay");
@@ -43,6 +47,7 @@ private:
         p.fillRect(rect(),Qt::transparent);
         p.setCompositionMode(QPainter::CompositionMode_SourceOver);
         direct::paint(p,size(),hud);
+        StudioBar(size(),hud,bar).paint(p,bar);
     }
 };
 
@@ -56,6 +61,10 @@ class Controls : public QObject {
     Rig rig;
     Projection camera, frozen;
     CameraNavigation navigation;
+    Studio studio;
+    QTimer studioNotice;
+    QElapsedTimer elapsed;
+    int elapsedSecond=-1;
     Solver solver;
     UpperBody body;
     PinnedPose pinned;
@@ -182,6 +191,27 @@ class Controls : public QObject {
     }
     void refresh() {
         if (!layer || changing) return;
+        if (layer->bar.rendering) {
+            // The render manager may have a modal progress window. Leave the
+            // non-activating HUD visible, without enabling any posing inputs.
+            const int sec=int(elapsed.elapsed()/1000);
+            if (sec!=elapsedSecond) {
+                elapsedSecond=sec;
+                QString progress;
+                auto *dialog=QApplication::activeModalWidget();
+                auto *meter=dialog?dialog->findChild<QProgressBar*>():nullptr;
+                if (meter && meter->isVisible() && meter->maximum()>meter->minimum()
+                    && meter->value()>=meter->minimum()) {
+                    const int percent=int(100.*(meter->value()-meter->minimum())/
+                                          (meter->maximum()-meter->minimum()));
+                    progress=QStringLiteral(" %1%").arg(percent);
+                }
+                layer->bar.status=QStringLiteral("Iray 렌더 중%1 · %2:%3")
+                    .arg(progress).arg(sec/60).arg(sec%60,2,10,QLatin1Char('0'));
+                layer->update();
+            }
+            return;
+        }
         Dz3DViewport *active = nullptr;
         if (available()) {
             auto mgr = main->getViewportMgr();
@@ -191,11 +221,13 @@ class Controls : public QObject {
         }
         if (!active || !active->isVisible() || active->width()<100 || active->height()<100) {
             finish(false);
+            layer->bar.hot=layer->bar.pressed=StudioAction::None;
             layer->hide();
             return;
         }
         if (view != active) {
             invalidate();
+            layer->bar.hot=layer->bar.pressed=StudioAction::None;
             view = active;
         }
         if (navigation.active() && !navigation.matches(view)) navigation.stop();
@@ -224,6 +256,17 @@ class Controls : public QObject {
             layer->update();
         }
         if (drag>=0 && !validDrag()) finish(false);
+        auto &bar=layer->bar;
+        const bool iray=irayView(view);
+        const auto output=outputSize(dzApp->getRenderMgr(),view->size(),bar.high);
+        if (bar.iray!=iray || bar.output!=output || bar.lighting!=studio.preset
+            || bar.transparent!=studio.transparent) {
+            bar.iray=iray;
+            bar.output=output;
+            bar.lighting=studio.preset;
+            bar.transparent=studio.transparent;
+            layer->update();
+        }
         markers();
         if (!layer->isVisible()) layer->show();
     }
@@ -231,6 +274,60 @@ class Controls : public QObject {
     void tell(const QString &message) {
         layer->hud.message=message;
         notice.start(2200);
+        layer->update();
+    }
+    void studioStatus(const QString &message,bool error) {
+        layer->bar.status=message;
+        layer->bar.error=error;
+        studioNotice.start(8000);
+        layer->update();
+        log(message);
+    }
+    void renderPng() {
+        if (!layer) return;
+        auto &bar=layer->bar;
+        auto *mgr=dzApp->getRenderMgr();
+        QString name,error;
+        if (mgr && available() && view && view->getCamera()) {
+            IrayRender render(mgr);
+            error=render.save(bar.output,bar.high,bar.transparent,name);
+        } else error=QStringLiteral("렌더할 뷰포트 확인");
+        bar.rendering=false;
+        studioStatus(error.isEmpty()?QStringLiteral("저장 · ")+name:error,!error.isEmpty());
+        refresh();
+    }
+    void studioCommand(StudioAction action) {
+        using A=StudioAction;
+        auto &bar=layer->bar;
+        if (action==A::Fold) bar.expanded=!bar.expanded;
+        else if (action==A::Draft || action==A::Final) bar.high=action==A::Final;
+        else if (action==A::None || action==A::Surface) return;
+        else if (!view->getCamera() || !dzApp->getRenderMgr() || dzApp->getRenderMgr()->isRendering())
+            studioStatus(QStringLiteral("렌더 상태와 카메라 확인"),true);
+        else if (action==A::Render) {
+            studioNotice.stop();
+            bar.error=false;
+            bar.rendering=true;
+            elapsedSecond=-1;
+            elapsed.start();
+            // Finish dispatching the mouse release before entering DAZ's renderer.
+            QTimer::singleShot(0,this,&Controls::renderPng);
+        } else {
+            QScopedValueRollback<bool> guard(changing,true);
+            QString error;
+            if (action==A::Preview) {
+                if (!switchPreview(view)) error=QStringLiteral("뷰포트 그리기 모드 확인");
+            } else {
+                const bool alpha=action==A::Alpha;
+                const auto next=alpha?studio.preset:action==A::Soft?Lighting::Soft:
+                    action==A::Rim?Lighting::Rim:action==A::Daylight?Lighting::Daylight:Lighting::Scene;
+                const bool transparent=alpha?!studio.transparent:next!=Lighting::Scene && studio.transparent;
+                error=studio.apply(next,transparent,view->getCamera(),rig.actor,!alpha);
+            }
+            if (!error.isEmpty()) studioStatus(error,true);
+            else if (bar.error) bar.status.clear();
+        }
+        refresh();
         layer->update();
     }
     void command(Option option,int id) {
@@ -432,8 +529,11 @@ class Controls : public QObject {
         return false;
     }
     bool eventFilter(QObject *watched,QEvent *e) override {
-        if (!layer || changing) return false;
+        if (!layer || changing || layer->bar.rendering) return false;
         auto type=e->type();
+        auto &bar=layer->bar;
+        if (type==QEvent::ApplicationDeactivate || (type==QEvent::Hide && watched==view))
+            bar.pressed=StudioAction::None;
         if (drag>=0 || navigation.active()) {
             if (type==QEvent::ApplicationDeactivate || (type==QEvent::Hide && watched==view)) {
                 finish(false);
@@ -488,6 +588,11 @@ class Controls : public QObject {
             // that wheel through to DAZ creates a scene-camera undo entry.
             if (!navigation.active() && !inViewport(watched,view->mapFromGlobal(wheel->globalPosition())))
                 return false;
+            if (!navigation.active() && StudioBar(view->size(),layer->hud,bar)
+                    .hit(view->mapFromGlobal(wheel->globalPosition()))!=StudioAction::None) {
+                e->accept();
+                return true;
+            }
             navigation.wheel(view,main->getViewportMgr(),wheel);
             e->accept();
             return true;
@@ -520,7 +625,27 @@ class Controls : public QObject {
             e->accept();
             return true;
         }
-        if (type==QEvent::MouseButtonRelease) return false;
+        const auto hit=inViewport(watched,local)?StudioBar(view->size(),hud,bar).hit(local):StudioAction::None;
+        if (hit!=bar.hot) {
+            bar.hot=hit;
+            if (hit!=StudioAction::None) hud.hovered=-1;
+            layer->update();
+        }
+        // A DAZ tool may have grabbed a drag outside the bar while handles
+        // were disabled. Never intercept its move or release over a button.
+        if (bar.pressed==StudioAction::None && (type==QEvent::MouseButtonRelease
+            || (type==QEvent::MouseMove && mouse->buttons()!=Qt::NoButton))) return false;
+        if (hit!=StudioAction::None || bar.pressed!=StudioAction::None) {
+            if (type==QEvent::MouseButtonRelease && mouse->button()==Qt::LeftButton) {
+                const auto pressed=bar.pressed;
+                bar.pressed=StudioAction::None;
+                if (hit==pressed && available()) studioCommand(hit);
+            } else if (type==QEvent::MouseButtonPress && mouse->button()==Qt::LeftButton && available())
+                bar.pressed=hit;
+            if (type!=QEvent::MouseMove) layer->update();
+            e->accept();
+            return true;
+        }
         if (type==QEvent::MouseMove) {
             int hot=pick(hud,local);
             if (hud.hovered!=hot) { hud.hovered=hot; layer->update(); }
@@ -567,6 +692,14 @@ class Controls : public QObject {
     }
 public:
     explicit Controls(DzMainWindow *host) : main(host), layer(new Overlay(host)) {
+        studioNotice.setSingleShot(true);
+        connect(&studioNotice,&QTimer::timeout,this,[this]{
+            if (layer) { layer->bar.status.clear(); layer->update(); }
+        });
+        connect(dzScene,&DzScene::sceneClearStarting,this,[this]{
+            studio.forget();
+            if (layer) layer->bar.status.clear();
+        });
         notice.setSingleShot(true);
         connect(&notice,&QTimer::timeout,this,[this]{
             if (layer) { layer->hud.message.clear(); layer->update(); }
@@ -620,5 +753,5 @@ public:
 using DirectPosePlugin = direct::Plugin;
 DZ_CUSTOM_PLUGIN_DEFINITION(DirectPosePlugin);
 DZ_PLUGIN_AUTHOR("DAZ Quick");
-DZ_PLUGIN_VERSION(2,4,0,0);
-DZ_PLUGIN_DESCRIPTION(QStringLiteral("Pose figures with viewport handles, anchors, surface controls and camera navigation."));
+DZ_PLUGIN_VERSION(2,5,0,0);
+DZ_PLUGIN_DESCRIPTION(QStringLiteral("Pose figures, navigate the camera, light the scene and render PNGs with NVIDIA Iray."));

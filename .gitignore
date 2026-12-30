@@ -9,6 +9,7 @@
 !/build.ps1
 !/launch-test.ps1
 !/layout.ps1
+/renders/
 
 !/native/
 !/ui/

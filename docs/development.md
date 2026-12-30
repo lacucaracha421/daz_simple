@@ -27,6 +27,9 @@ Windows의 PowerShell 7에서 `V:\tools\daz-quick`을 작업 폴더로 사용한
 | 관절 매핑, 프리셋, 파일, 실행 취소 | 같은 파일의 `Rig`, `presets`, `run`과 [포즈 규격](pose.md) |
 | 마우스 입력과 되돌리기 | [direct.cpp](../native/direct.cpp), [direct.def](../native/direct.def) |
 | 뷰포트 클릭 판정, 카메라 회전·이동·확대 | [direct_camera.h](../native/direct_camera.h), [direct.cpp](../native/direct.cpp) |
+| 스튜디오 막대와 입력 | [direct_studio_bar.h](../native/direct_studio_bar.h), [direct.cpp](../native/direct.cpp) |
+| 뷰포트 모드, 조명과 배경 | [direct_studio.h](../native/direct_studio.h) |
+| Iray 품질 설정과 PNG 출력 | [direct_render.h](../native/direct_render.h) |
 | 화면 표시와 위치 변환 | [direct_overlay.h](../native/direct_overlay.h), [direct_projection.h](../native/direct_projection.h) |
 | 골반·몸통 이동에 따른 관절 고정 | [direct_pelvis.h](../native/direct_pelvis.h), [direct_solver.h](../native/direct_solver.h) |
 | 인물 전체 이동, 어깨, 손목·발목 회전과 좌우 복사 | [direct_motion.h](../native/direct_motion.h) |
@@ -136,6 +139,16 @@ Start-Process -FilePath (Join-Path $homeDir 'DAZStudio.exe') -WorkingDirectory $
 | 종료 처리 | 간편 화면에서 패널만 닫기 | 일반 레이아웃이 돌아오고 DAZ 창과 장면이 남는다. |
 
 영향을 받는 행만 확인한다. 저장 검사는 실험 폴더의 최근 파일을 갱신한다. 재사용할 값은 미리 보관한다. 기록에는 검사한 DLL의 해시, 인스턴스, 조작 결과와 미확인 범위를 남긴다.
+
+### 스튜디오와 PNG 검증
+
+1. 아래 [백그라운드 조작 절차](#복잡한-자세-검증)로 실험 창 하나만 연다. [스튜디오 막대](../README.md#스튜디오와-png-렌더)의 버튼에 직접 클릭을 보낸다. 스크립트는 장면 준비와 상태 확인에 쓴다. 스크립트에서 직접 렌더한 결과는 버튼 검증에 포함하지 않는다.
+2. 막대를 접고 **Iray 보기**를 켰다가 끈다. 활성 3D 뷰포트의 `getUserDrawStyle()`과 `captureImage()`로 **Texture Shaded → NVIDIA Iray → Texture Shaded** 전환을 확인한다. Iray를 처음 열면 DAZ가 자체 환경과 톤 매핑 노드를 추가할 수 있다.
+3. **소프트 → 림 조명 → 주광 → 장면 기본** 순서로 전환한다. `DAZQuick.DirectPose.Studio` 태그가 있는 조명은 차례로 2개, 3개, 2개, 0개다. 환경 노드가 없으면 플러그인이 임시로 만든다. 원래 장면에 환경 노드가 있었다면 노드와 설정을 보존한다. 이름이 겹치는 별도 조명과 소품, 배경 텍스처가 그대로인지 확인한다. 추가한 조명 아래에 다른 노드를 연결하면 해당 노드를 분리하기 전까지 전환을 막는다.
+4. 두 품질에서 **PNG 렌더**를 누른다. `DzRenderMgr`에 현재 프레임용 `DzRenderOptions` 사본을 넘긴다. **미리보기**는 긴 변 1,280픽셀, 최대 64샘플과 90초다. **최종**은 긴 변 2,560픽셀, 최대 2,048샘플과 1,200초다. 최종 수렴 목표는 98.5%다. 시간이나 샘플 한도에 먼저 도달할 수 있다.
+5. DAZ는 취소해도 중간 이미지를 쓸 수 있다. `renders\` 아래 임시 폴더에서 렌더하고 성공한 파일만 `yyyyMMdd-HHmmss-zzz.png`로 옮긴다. 완료와 **Cancel** 직후에 파일 목록, 렌더 설정과 막대 상태를 대조한다. 검증용 사본은 `test\`에 둔다.
+6. **투명 배경**을 켜고 화면 모서리가 빈 구도로 한 장 더 렌더한다. 원본 PNG에서 배경 알파 0, 인물 내부 255와 경계의 중간값을 각각 확인한다. PNG 형식이나 알파 채널의 존재만으로 투명도를 판정하지 않는다.
+7. 관절을 한 번 움직인 뒤 위 조작 전후 인물과 뼈의 위치·회전, `UndoStack`의 인덱스와 실행 취소·다시 실행 항목을 대조한다. `Ctrl+Z`로 관절만 되돌린 뒤 조명과 렌더를 다시 사용하고 `Ctrl+Y`로 같은 자세가 복원되는지 확인한다.
 
 ### 복잡한 자세 검증
 
