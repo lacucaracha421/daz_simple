@@ -1,0 +1,555 @@
+#include "dzapp.h"
+#include "dzversion.h"
+#include "dzplugin.h"
+#include "dzmainwindow.h"
+#include "dzviewportmgr.h"
+#include "dzviewport.h"
+#include "dz3dviewport.h"
+#include "dzundostack.h"
+#include "direct_overlay.h"
+#include "direct_projection.h"
+#include "direct_rig.h"
+#include "direct_solver.h"
+#include "direct_body.h"
+#include "direct_pelvis.h"
+#include "direct_contact.h"
+#include <QMenu>
+#include <QApplication>
+#include <QKeyEvent>
+#include <QMouseEvent>
+#include <QTimer>
+#include <QWindow>
+#include <memory>
+
+namespace direct {
+static void log(const QString &s) { dzApp->writeToLog(QStringLiteral("DirectPose: ") + s, true); }
+
+class Overlay : public QWidget {
+public:
+    Hud hud;
+    explicit Overlay(QWidget *owner) : QWidget(owner, Qt::Tool | Qt::FramelessWindowHint |
+        Qt::WindowDoesNotAcceptFocus | Qt::WindowTransparentForInput | Qt::NoDropShadowWindowHint) {
+        setObjectName("DirectPoseOverlay");
+        setAttribute(Qt::WA_TranslucentBackground);
+        setAttribute(Qt::WA_ShowWithoutActivating);
+        setAttribute(Qt::WA_TransparentForMouseEvents);
+    }
+private:
+    void paintEvent(QPaintEvent*) override {
+        QPainter p(this);
+        p.setCompositionMode(QPainter::CompositionMode_Source);
+        p.fillRect(rect(),Qt::transparent);
+        p.setCompositionMode(QPainter::CompositionMode_SourceOver);
+        direct::paint(p,size(),hud);
+    }
+};
+
+class Controls : public QObject {
+    QPointer<DzMainWindow> main;
+    QPointer<Dz3DViewport> view;
+    QPointer<Overlay> layer;
+    QTimer timer;
+    bool dirty = true, projectionError = false, changing = false;
+    bool toolChanged = true, restoreActivePose = false;
+    Rig rig;
+    Projection camera, frozen;
+    Solver solver;
+    UpperBody body;
+    PinnedPose pinned;
+    FigureMove figure;
+    ShoulderFollow shoulder;
+    EndTurn endTurn;
+    QQuaternion orientation;
+    QHash<DzSkeleton*,unsigned> actorPins;
+    QTimer notice;
+    std::unique_ptr<DzUndoStackHold> undo;
+    QPointF press, last, tangent;
+    QVector3D tip;
+    float depth = 0, reach = 0, wheelAngle = 0;
+    bool turning=false, whole=false;
+    int drag = -1;
+
+    bool available() const {
+        return main && layer && !dzApp->isClosing() && dzScene && !dzScene->isLoading()
+            && !dzApp->hasActiveModalWidget() && !QApplication::activePopupWidget()
+            && main->isVisible() && !main->isMinimized();
+    }
+    void finish(bool keep) {
+        if (drag < 0) return;
+        drag = -1;
+        if (layer) {
+            layer->hud.dragging = layer->hud.hovered = -1;
+            layer->hud.rotating = layer->hud.showAxes = false;
+            layer->hud.readout.clear();
+            layer->hud.limited = false;
+            layer->update();
+        }
+        if (view && QWidget::mouseGrabber() == view) view->releaseMouse();
+        if (undo) {
+            auto held = std::move(undo);
+            if (keep) held->accept(QStringLiteral("직접 관절 조작"));
+            else held->cancel();
+        }
+    }
+    void invalidate() {
+        finish(false);
+        dirty = true;
+    }
+    bool validDrag() const {
+        if (drag==PinnedPose::Handle)
+            return whole ? rig.actor && rig.hip : rig.hasHip();
+        return drag>=0 && rig.actor && (drag>=UpperBody::Torso ? rig.hasBody() : rig.limbs[drag%4].valid());
+    }
+    void markers() {
+        auto &hud = layer->hud;
+        hud.hasHip=rig.actor && rig.hip;
+        QVector<Marker> next;
+        QString actor;
+        if (hud.enabled && rig.actor && rig.actor->isVisibleInViewport()) {
+            actor = rig.actor->getLabel();
+            if (actor.isEmpty()) actor = rig.actor->getName();
+            if (camera.read(view)) {
+                auto add=[&](int id, QVector3D point) {
+                    QPointF pos;
+                    if (camera.project(point,pos) && QRectF(view->rect()).contains(pos))
+                        next.push_back({pos,id});
+                };
+                for (int id=0; id<8; ++id) {
+                    const Chain &c = rig.limbs[id%4];
+                    if (!c.valid()) continue;
+                    auto node = id<4 ? c.tip : c.lower;
+                    add(id,position(node->getWSPos()));
+                }
+                if (rig.hasBody()) {
+                    for (int id : {UpperBody::Torso,UpperBody::Head})
+                        add(id,UpperBody::anchor(rig,id));
+                }
+                if (rig.hasHip() || (hud.figure && rig.hip))
+                    add(PinnedPose::Handle,position(rig.hip->getWSPos()));
+                if (hud.showAxes && drag>=0) {
+                    DzNode *node=drag==PinnedPose::Handle?static_cast<DzNode*>(rig.hip.data())
+                                                         :rig.limbs[drag%4].tip.data();
+                    const auto point=position(node->getWSPos());
+                    const auto q=worldRotation(node);
+                    QVector3D edge;
+                    if (camera.pull(point,{31,0},0,edge)) {
+                        for (int i=0;i<3;i++) {
+                            QVector3D axis;
+                            axis[i]=(edge-point).length();
+                            if (!camera.project(point+q.rotatedVector(axis),hud.axes[i]))
+                                hud.showAxes=false;
+                        }
+                    }
+                }
+            } else if (!projectionError) {
+                log("viewport ray unavailable");
+                projectionError = true;
+            }
+        }
+        bool same = hud.actor==actor && next.size()==hud.markers.size();
+        for (int i=0; same && i<next.size(); ++i)
+            same = next[i].id == hud.markers[i].id && QLineF(next[i].point,hud.markers[i].point).length()<.1;
+        if (!same) {
+            hud.actor=actor;
+            hud.markers=std::move(next);
+            if (drag<0) hud.hovered=pick(hud,view->mapFromGlobal(QCursor::pos()));
+            layer->update();
+        }
+    }
+    // The compact layout starts with ActivePose. A near miss on a small
+    // marker should select the figure, not pull an arbitrary finger or limb.
+    void syncTool(DzViewportMgr *mgr) {
+        if (!mgr || !toolChanged) return;
+        toolChanged=false;
+        auto active=mgr->getActiveTool();
+        auto select=mgr->findTool("DzPickTool");
+        auto pose=mgr->findTool("DzEasyPosingTool");
+        if (!select || !pose) return;
+        if (active!=select) restoreActivePose=false;
+        if (layer->hud.enabled && active==pose) {
+            mgr->setActiveTool(select);
+            restoreActivePose=true;
+        } else if (!layer->hud.enabled && restoreActivePose && active==select) {
+            restoreActivePose=false;
+            mgr->setActiveTool(pose);
+        }
+    }
+    void refresh() {
+        if (!layer || changing) return;
+        Dz3DViewport *active = nullptr;
+        if (available()) {
+            auto mgr = main->getViewportMgr();
+            syncTool(mgr);
+            auto vp = mgr ? mgr->getActiveViewport() : nullptr;
+            if (vp) active = vp->get3DViewport();
+        }
+        if (!active || !active->isVisible() || active->width()<100 || active->height()<100) {
+            finish(false);
+            layer->hide();
+            return;
+        }
+        if (view != active) {
+            invalidate();
+            view = active;
+        }
+        QRect area(view->mapToGlobal(QPoint()),view->size());
+        if (area != layer->geometry()) {
+            finish(false);
+            layer->setGeometry(area);
+        }
+        if (dirty) {
+            DzSkeleton *previous=rig.actor.data();
+            rig=resolveRig();
+            dirty=false;
+            auto *actor=rig.actor.data();
+            if (actor && !actorPins.contains(actor)) {
+                actorPins.insert(actor,0x0cu); // Plant both feet until individually released.
+                connect(actor,&QObject::destroyed,this,[this,actor]{actorPins.remove(actor);});
+            }
+            auto &hud=layer->hud;
+            hud.pins=actorPins.value(actor,0);
+            for (int i=0;i<4;++i) if (!rig.limbs[i].valid()) hud.pins &= ~(0x11u<<i);
+            if (actor!=previous) {
+                hud.figure=false;
+                hud.message.clear();
+                hud.hovered=-1;
+            }
+            layer->update();
+        }
+        if (drag>=0 && !validDrag()) finish(false);
+        markers();
+        if (!layer->isVisible()) layer->show();
+    }
+    enum class Option { Pin, Level, Floor, Mirror, Figure };
+    void tell(const QString &message) {
+        layer->hud.message=message;
+        notice.start(2200);
+        layer->update();
+    }
+    void command(Option option,int id) {
+        if (!layer || !rig.actor || dirty || changing || drag>=0 || !layer->hud.enabled
+            || dzApp->isClosing() || dzScene->isLoading()) return;
+        auto &hud=layer->hud;
+        if (option==Option::Figure) {
+            hud.figure=!hud.figure;
+            tell(hud.figure?QStringLiteral("전체 이동 · 관절 고정 일시 해제"):detail::pinSummary(hud));
+            return;
+        }
+        const int limb=id%4;
+        if (id<0 || (id!=PinnedPose::Handle && (id>=8 || !rig.limbs[limb].valid()))) return;
+        if (option==Option::Pin && id<8) {
+            const bool on=!(hud.pins & (1u<<id));
+            hud.pins &= ~(0x11u<<limb); // One anchor per two-link chain.
+            if (on) hud.pins |= 1u<<id;
+            actorPins[rig.actor.data()]=hud.pins;
+            tell(detail::name(id)+(on?QStringLiteral(" 고정"):QStringLiteral(" 고정 해제")));
+            return;
+        }
+        changing=true;
+        DzUndoStackHold action;
+        bool ok=false,limited=false;
+        QString label;
+        if (option==Option::Floor) {
+            label=QStringLiteral("바닥에 놓기");
+            if (id==PinnedPose::Handle) ok=groundFigure(rig);
+            else if (id<4) ok=groundEnd(rig.limbs[id],id>=2,hud.pins & (0x10u<<id),limited);
+        } else if (option==Option::Level && id<4) {
+            label=QStringLiteral("수평 맞춤");
+            ok=levelEnd(rig.limbs[id],id,limited);
+        } else if (option==Option::Mirror && id<8) {
+            label=QStringLiteral("반대편에 복사");
+            ok=mirrorLimb(rig,limb,limited);
+        }
+        if (ok) action.accept(label);
+        else action.cancel();
+        dzScene->update();
+        markers();
+        changing=false;
+        tell(!ok?QStringLiteral("적용 불가 · 관절 또는 메시 확인")
+                :limited?label+QStringLiteral(" · 가동 한계"):label+QStringLiteral(" 완료"));
+    }
+    void menu(int id,QPoint global) {
+        auto *options=new QMenu(main);
+        options->setAttribute(Qt::WA_DeleteOnClose);
+        QPointer<DzSkeleton> owner=rig.actor;
+        auto item=[&](QString text,Option op) {
+            options->addAction(text,this,[this,id,owner,op]{
+                if (owner && rig.actor==owner) command(op,id);
+            });
+        };
+        if (id==PinnedPose::Handle) {
+            item(layer->hud.figure?QStringLiteral("골반 조작"):QStringLiteral("인물 전체 조작"),Option::Figure);
+            item(QStringLiteral("인물 전체를 바닥에 놓기\tG"),Option::Floor);
+        } else {
+            const bool pin=layer->hud.pins & (1u<<id);
+            item(pin?QStringLiteral("고정 해제\tCtrl+클릭"):QStringLiteral("위치 고정\tCtrl+클릭"),Option::Pin);
+            if (id<4) {
+                item(id<2?QStringLiteral("손바닥 수평 맞춤\tF"):QStringLiteral("발바닥 수평 맞춤\tF"),Option::Level);
+                item(QStringLiteral("바닥에 놓기\tG"),Option::Floor);
+            }
+            if (rig.limbs[(id%4)^1].valid()) {
+                options->addSeparator();
+                item(id%4<2?QStringLiteral("반대편 팔에 복사\tM"):QStringLiteral("반대편 다리에 복사\tM"),Option::Mirror);
+            }
+        }
+        options->popup(global);
+    }
+    bool start(int id,QPointF local,bool shift) {
+        frozen=camera;
+        auto &hud=layer->hud;
+        turning=shift;
+        whole=id==PinnedPose::Handle && hud.figure;
+        if (id==PinnedPose::Handle) {
+            if (whole) {
+                if (!figure.begin(rig,turning)) return false;
+                reach=std::max(10.f,(position(rig.hip->getWSPos())-position(rig.actor->getWSPos())).length());
+            } else {
+                if (!pinned.begin(rig,id,turning,hud.pins,frozen)) return false;
+                reach=pinned.reach();
+            }
+            tip=position(rig.hip->getWSPos());
+        } else if (id==UpperBody::Torso) {
+            if (!pinned.begin(rig,id,false,hud.pins,frozen)) return false;
+        } else if (id==UpperBody::Head) {
+            if (!body.begin(rig,id,frozen)) return false;
+        } else {
+            auto &c=rig.limbs[id%4];
+            if (!c.valid()) return false;
+            if (turning && id<4) {
+                if (!endTurn.begin(c,id<2)) return false;
+            } else if (!solver.begin(c.upper,c.lower,c.tip,id%4>=2)) return false;
+            tip=position(c.tip->getWSPos());
+            orientation=worldRotation(c.tip);
+            const auto root=position(c.upper->getWSPos()),mid=position(c.lower->getWSPos());
+            tangent=frozen.tangent(root,mid,tip,id%2);
+            reach=(mid-root).length()+(tip-mid).length();
+            if (id<2 && !turning) shoulder.begin(c,reach);
+        }
+        press=last=local;
+        depth=wheelAngle=0;
+        drag=id;
+        hud.dragging=id;
+        hud.message.clear();
+        hud.rotating=turning;
+        hud.showAxes=turning && (id<4 || id==PinnedPose::Handle);
+        hud.limited=false;
+        layer->update();
+        view->grabMouse(Qt::ClosedHandCursor);
+        return true;
+    }
+    bool moveLimb(QVector3D target,QPointF offset) {
+        const auto &c=rig.limbs[drag%4];
+        const unsigned pins=layer->hud.pins;
+        if (turning && drag<4) return endTurn.apply(frozen.turn(offset,wheelAngle));
+        bool reached;
+        if (drag>=4) {
+            const float angle=std::clamp(float(QPointF::dotProduct(tangent,offset))*.012f,-3.14159f,3.14159f);
+            reached=turning?solver.fold(float(offset.y())*.55f):solver.apply(target,angle);
+        } else if (pins & (0x10u<<drag)) {
+            reached=solver.aimLower(target);
+        } else {
+            const bool follow=drag<2 && shoulder.apply(target);
+            reached=solver.apply(target,0,follow);
+        }
+        if ((pins & (1u<<(drag%4))) && canTurn(c.tip) && !turnTo(c.tip,orientation)) reached=false;
+        return reached;
+    }
+    void move(QPointF local,float ticks=0) {
+        if (drag<0 || changing) return;
+        if (!available() || !view || !validDrag()) {
+            finish(false);
+            return;
+        }
+        if (ticks==0 && QLineF(local,last).length()<.1) return;
+        last=local;
+        const QPointF offset=local-press;
+        QVector3D target=tip;
+        const bool translating=!turning && (drag<4 || drag==PinnedPose::Handle);
+        if (translating) {
+            depth=std::clamp(depth+ticks*3.5f,-reach*2.f,reach*2.f);
+            if (!frozen.pull(tip,offset,depth,target)) { finish(false); return; }
+        } else wheelAngle=std::clamp(wheelAngle+ticks*4.f,-360.f,360.f);
+        changing=true;
+        if (!undo) undo=std::make_unique<DzUndoStackHold>();
+        bool reached;
+        if (whole) reached=turning?figure.rotate(frozen.turn(offset,wheelAngle)):figure.translate(target);
+        else if (drag==PinnedPose::Handle || drag==UpperBody::Torso)
+            reached=pinned.apply(target,offset,wheelAngle);
+        else if (drag==UpperBody::Head) reached=body.apply(offset,wheelAngle);
+        else reached=moveLimb(target,offset);
+        auto &hud=layer->hud;
+        hud.limited=!reached;
+        if (translating) {
+            auto node=drag<4?rig.limbs[drag].tip:rig.hip;
+            hud.readout=QStringLiteral("높이 %1 cm · 깊이 변화 %2 cm")
+                .arg(node->getWSPos()[1],0,'f',1).arg(depth,0,'f',1);
+        } else if (turning && drag>=4 && drag<8) {
+            hud.readout=QStringLiteral("굽힘 변화 %1°").arg(offset.y()*.55,0,'f',1);
+        } else if (turning) {
+            const double gain=drag==PinnedPose::Handle && !whole?.32:.45;
+            hud.readout=QStringLiteral("상하 %1° · 좌우 %2° · 휠 %3°")
+                .arg(offset.y()*gain,0,'f',1).arg(offset.x()*gain,0,'f',1).arg(wheelAngle,0,'f',1);
+        }
+        dzScene->update();
+        markers();
+        layer->update();
+        changing=false;
+    }
+    bool eventFilter(QObject *watched,QEvent *e) override {
+        if (!layer || changing) return false;
+        auto type=e->type();
+        if (drag>=0) {
+            if (type==QEvent::ApplicationDeactivate || (type==QEvent::Hide && watched==view)) {
+                finish(false);
+                return false;
+            }
+            if (type==QEvent::KeyPress || type==QEvent::ShortcutOverride) {
+                auto key=static_cast<QKeyEvent*>(e);
+                if (key->key()==Qt::Key_Escape) {
+                    e->accept();
+                    if (type==QEvent::KeyPress) finish(false);
+                    return true;
+                }
+            }
+            if (type==QEvent::Wheel) {
+                auto wheel=static_cast<QWheelEvent*>(e);
+                if (drag<4 || drag>=UpperBody::Torso) move(last,wheel->angleDelta().y()/120.f);
+                e->accept();
+                return true;
+            }
+        }
+        if ((type==QEvent::KeyPress || type==QEvent::ShortcutOverride) && drag<0
+            && view && layer->isVisible() && layer->hud.enabled && available()
+            && (watched==view || QApplication::activeWindow()==main)) {
+            auto *key=static_cast<QKeyEvent*>(e);
+            const int id=layer->hud.hovered;
+            const bool level=key->key()==Qt::Key_F && id>=0 && id<4;
+            const bool floor=key->key()==Qt::Key_G && ((id>=0 && id<4) || id==PinnedPose::Handle);
+            const bool mirror=key->key()==Qt::Key_M && id>=0 && id<8;
+            auto focus=QApplication::focusWidget();
+            if ((level || floor || mirror) && key->modifiers()==Qt::NoModifier
+                && (watched==view || !focus || focus==view || view->isAncestorOf(focus))) {
+                if (type==QEvent::KeyPress && !key->isAutoRepeat())
+                    command(level?Option::Level:floor?Option::Floor:Option::Mirror,id);
+                e->accept();
+                return true;
+            }
+        }
+        if (!view || !layer->isVisible() || (type!=QEvent::MouseButtonPress &&
+            type!=QEvent::MouseButtonDblClick && type!=QEvent::MouseButtonRelease &&
+            type!=QEvent::MouseMove)) return false;
+        auto mouse=static_cast<QMouseEvent*>(e);
+        const QPointF local=view->mapFromGlobal(mouse->globalPosition());
+        if (drag>=0) {
+            if (type==QEvent::MouseMove) {
+                if (mouse->buttons() & Qt::LeftButton) move(local);
+                else finish(false);
+            } else if (type==QEvent::MouseButtonRelease && mouse->button()==Qt::LeftButton) {
+                move(local);
+                finish(true);
+            } else if (type==QEvent::MouseButtonPress && mouse->button()==Qt::RightButton)
+                finish(false);
+            e->accept();
+            return true;
+        }
+        auto &hud=layer->hud;
+        if (type==QEvent::MouseButtonRelease) return false;
+        if (type==QEvent::MouseMove) {
+            int hot=pick(hud,local);
+            if (hud.hovered!=hot) { hud.hovered=hot; layer->update(); }
+            return false;
+        }
+        const bool shift=mouse->modifiers()==Qt::ShiftModifier;
+        const bool control=mouse->modifiers()==Qt::ControlModifier;
+        const bool right=mouse->button()==Qt::RightButton;
+        if ((!right && mouse->button()!=Qt::LeftButton)
+            || (!shift && !control && mouse->modifiers()!=Qt::NoModifier)
+            || !QRectF(view->rect()).contains(local) || !available()) return false;
+        if (auto widget=qobject_cast<QWidget*>(watched)) {
+            if (widget!=view && !view->isAncestorOf(widget)) return false;
+        } else if (auto window=qobject_cast<QWindow*>(watched)) {
+            // Qt3D can deliver events to a child QWindow rather than its QWidget.
+            while (window->parent()) window=window->parent();
+            if (window!=view->window()->windowHandle()) return false;
+        } else return false;
+        if (toggleRect(view->size()).contains(local)) {
+            if (shift || control || right) return false;
+            hud.enabled=!hud.enabled;
+            toolChanged=true;
+            hud.hovered=-1;
+            refresh();
+            layer->update();
+        } else {
+            if (!hud.enabled) return false;
+            refresh();
+            const int id=pick(hud,local);
+            const auto area=detail::modeArea(toggleRect(view->size()),view->size());
+            if (hud.hasHip && area.contains(local) && !right && !control && !shift) {
+                if (hud.figure!=(local.x()>=area.center().x())) command(Option::Figure,PinnedPose::Handle);
+            } else if (id<0) return false;
+            else if (right && !control && !shift && (id<8 || id==PinnedPose::Handle))
+                menu(id,mouse->globalPosition().toPoint());
+            else if (control && !right && id<8) command(Option::Pin,id);
+            else if (control || right || (shift && id>=8 && id!=PinnedPose::Handle)) return false;
+            else if (!start(id,local,shift)) tell(QStringLiteral("조작 불가 · 관절 잠금 확인"));
+        }
+        e->accept();
+        return true;
+    }
+public:
+    explicit Controls(DzMainWindow *host) : main(host), layer(new Overlay(host)) {
+        notice.setSingleShot(true);
+        connect(&notice,&QTimer::timeout,this,[this]{
+            if (layer) { layer->hud.message.clear(); layer->update(); }
+        });
+        QObject::connect(&timer,&QTimer::timeout,this,&Controls::refresh);
+        QObject::connect(main->getViewportMgr(),&DzViewportMgr::activeToolSwitched,this,[this]{
+            toolChanged=true;
+        });
+        QObject::connect(dzScene,&DzScene::primarySelectionChanged,this,&Controls::invalidate);
+        QObject::connect(dzScene,&DzScene::nodeAdded,this,&Controls::invalidate);
+        QObject::connect(dzScene,&DzScene::aboutToRemoveNode,this,&Controls::invalidate);
+        QObject::connect(dzScene,&DzScene::sceneCleared,this,&Controls::invalidate);
+        QObject::connect(dzScene,&DzScene::currentTimeChanged,this,[this]{finish(false);});
+        qApp->installEventFilter(this);
+        timer.start(33);
+    }
+    ~Controls() override {
+        timer.stop();
+        qApp->removeEventFilter(this);
+        finish(false);
+        delete layer.data();
+    }
+};
+
+class Plugin final : public DzPlugin {
+    std::unique_ptr<Controls> controls;
+    void attach() {
+        if (dzApp->isClosing()) return;
+        auto main = dzApp->getInterface();
+        if (!main || !dzScene || dzApp->isStarting()) {
+            QTimer::singleShot(250,this,[this]{attach();});
+            return;
+        }
+        controls=std::make_unique<Controls>(main);
+        log("ready");
+    }
+public:
+    Plugin() : DzPlugin("Direct Pose") {}
+    void startup() override {
+        DzPlugin::startup();
+        auto instance=dzApp->instanceName();
+        if (instance=="TashaPoseSDK" || instance=="TashaPoseSDKLab")
+            QTimer::singleShot(250,this,[this]{attach();});
+    }
+    void shutdown() override {
+        controls.reset();
+        DzPlugin::shutdown();
+    }
+};
+} // namespace direct
+using DirectPosePlugin = direct::Plugin;
+DZ_CUSTOM_PLUGIN_DEFINITION(DirectPosePlugin);
+DZ_PLUGIN_AUTHOR("DAZ Quick");
+DZ_PLUGIN_VERSION(2,0,0,0);
+DZ_PLUGIN_DESCRIPTION(QStringLiteral("Pose figures with viewport handles, independent anchors and surface controls."));
