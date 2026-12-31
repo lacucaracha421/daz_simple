@@ -25,13 +25,13 @@ class StudioBar {
     QRectF &area(Action a) { return areas[int(a)]; }
     QRectF area(Action a) const { return areas[int(a)]; }
 public:
-    StudioBar(QSize size,const Hud &pose,const StudioHud &s) {
+    StudioBar(QSize size,const Hud &pose,const StudioHud &s,int reserve=0) {
         const auto toggle=toggleRect(size);
         const qreal x=toggle.x(),w=qMin(244.,size.width()-2*x);
         const qreal y=toggle.bottom()+6+(pose.enabled?(pose.actor.isEmpty()?34:70):0);
         const int footer=s.status.isEmpty()?0:24;
         if (w<210 || y+32+footer>size.height()-4) return;
-        open=s.expanded && y+136+footer<=size.height()-4;
+        open=s.expanded && y+136+footer+reserve<=size.height()-4;
         panel={x,y,w,qreal((open?136:32)+footer)};
         area(Action::Fold)={x,y,w-96,32};
         area(Action::Preview)={x+w-96,y,96,32};
@@ -48,6 +48,7 @@ public:
         area(Action::Render)={x+6,y+100,w-12,30};
     }
     QRectF bounds() const { return panel; }
+    bool expanded() const { return open; }
     Action hit(QPointF local) const {
         if (!panel.contains(local)) return Action::None;
         for (int i=int(Action::Fold);i<=int(Action::Render);++i)

@@ -4,7 +4,7 @@
 #include "dzwsmodifier.h"
 #include "dzundostack.h"
 #include "dzerrorcodes.h"
-#include "dzpresentation.h"
+#include "direct_wardrobe.h"
 #include "dzfacetshape.h"
 #include <QElapsedTimer>
 #include <QMutex>
@@ -62,12 +62,7 @@ inline Parts targets(const Rig &rig) {
     Parts parts={actor};
     for (int i=0;i<actor->getNumFollowSkeletons();++i) {
         auto *f=qobject_cast<DzFigure*>(actor->getFollowSkeleton(i));
-        if (!visible(f) || f->getFollowTarget()!=actor) continue;
-        // Eyes, mouth, lashes and hair are followers too. Imported wardrobe
-        // can lack presentation metadata; require an actual fit relationship.
-        const auto *p=f->getPresentation();
-        if (p && !p->getType().isEmpty() && !p->getType().startsWith("Follower/Wardrobe")
-            && p->getType()!="Follower") continue;
+        if (!visible(f) || !wardrobe::fitted(actor,f)) continue;
         parts.push_back(f);
     }
     return parts;
@@ -374,12 +369,19 @@ struct Frame {
             (!settled.empty() && settled.size()!=size_t(count))) return false;
         const auto *data=raw.empty()?mesh->getVerticesPtr():nullptr;
         const auto &region=cache.cage;
+        auto *facets=qobject_cast<DzFacetMesh*>(mesh);
+        const bool hidden=target.control.matches(facets) && facets->hasHiddenFacets();
         for (int i=0;i<count;++i) {
             const int mask=region.blocked[i];
             if (mask&3) continue;
             const V p=data?V(data[i][0],data[i][1],data[i][2]):raw[i];
             const V q=settled.empty()?p:settled[i];
             if (!inRange(p) && (q==p || !inRange(q))) continue;
+            // A visible garment can transfer pressure to other layers. Do
+            // not transfer it to vertices belonging only to hidden faces.
+            if (hidden && std::none_of(region.incident.begin()+region.first[i],
+                                       region.incident.begin()+region.first[i+1],
+                                       [facets](int f){return !facets->isFacetHidden(f);})) continue;
             const int material=region.material[i];
             if (part) {
                 target.fitted.push_back({i,material,mask,p,q});

@@ -14,6 +14,7 @@
 #include "direct_pelvis.h"
 #include "direct_contact.h"
 #include "direct_snap.h"
+#include "direct_wardrobe.h"
 #include "direct_indent.h"
 #include "direct_camera.h"
 #include "direct_studio_bar.h"
@@ -39,8 +40,12 @@ public:
     Hud hud;
     StudioHud bar;
     DetailHud details;
+    StudioBar studioBar() const {
+        const int reserve=hud.enabled && !hud.actor.isEmpty()?details.studioReserve():0;
+        return StudioBar(size(),hud,bar,reserve);
+    }
     DetailBar detailBar() const {
-        return DetailBar(size(),hud.enabled?StudioBar(size(),hud,bar).bounds():QRectF{},
+        return DetailBar(size(),hud.enabled?studioBar().bounds():QRectF{},
                          details,!hud.actor.isEmpty());
     }
     explicit Overlay(QWidget *owner) : QWidget(owner, Qt::Tool | Qt::FramelessWindowHint |
@@ -57,7 +62,7 @@ private:
         p.fillRect(rect(),Qt::transparent);
         p.setCompositionMode(QPainter::CompositionMode_SourceOver);
         direct::paint(p,size(),hud);
-        StudioBar(size(),hud,bar).paint(p,bar);
+        studioBar().paint(p,bar);
         detailBar().paint(p,details);
     }
 };
@@ -77,6 +82,9 @@ class Controls : public QObject {
     QElapsedTimer physicsCheck;
     QTimer physicsNotice;
     QString targetSummary;
+    wardrobe::Wardrobe wardrobe;
+    QElapsedTimer wardrobeCheck;
+    int wardrobeUndo=-1;
     QElapsedTimer elapsed;
     int elapsedSecond=-1;
     Solver solver;
@@ -232,6 +240,23 @@ class Controls : public QObject {
             physicsCheck.start();
         }
         if (!rig.actor || layer->hud.actor.isEmpty()) return;
+        if (drag<0 && !detailDrag() && (!wardrobeCheck.isValid() || wardrobeCheck.elapsed()>=500
+            || wardrobeUndo!=dzUndoStack->getCurrentIndex())) {
+            auto next=wardrobe.items(rig.actor);
+            if (d.clothes!=next) {
+                if (d.pressed==D::All || DetailHud::piece(d.pressed)) d.pressed=D::None;
+                const auto gaps=[](const wardrobe::Items &items) {
+                    return std::any_of(items.begin(),items.end(),[](const auto &i){return i.incomplete();});
+                };
+                const auto warning=QStringLiteral("타샤 · 하체 메시 일부 없음");
+                if (gaps(next) && !gaps(d.clothes)) tell(warning);
+                else if (!gaps(next) && layer->hud.message==warning) layer->hud.message.clear();
+                d.clothes=std::move(next);
+                layer->update();
+            }
+            wardrobeUndo=dzUndoStack->getCurrentIndex();
+            wardrobeCheck.start();
+        }
         bool repaint=false;
         auto set=[&](auto &dst,auto value) {
             if (dst!=value) { dst=value; repaint=true; }
@@ -321,6 +346,7 @@ class Controls : public QObject {
         if (dirty) {
             DzSkeleton *previous=rig.actor.data();
             rig=resolveRig();
+            wardrobe.clear(true);
             for (int i=0;i<2;++i) hands[i].bind(rig.limbs[i],i);
             dirty=false;
             auto *actor=rig.actor.data();
@@ -335,7 +361,9 @@ class Controls : public QObject {
                 hud.figure=false;
                 hud.message.clear();
                 hud.hovered=-1;
+                layer->details.firstItem=0;
             }
+            wardrobeCheck.invalidate();
             indentation.request();
             layer->update();
         }
@@ -390,7 +418,10 @@ class Controls : public QObject {
     void studioCommand(StudioAction action) {
         using A=StudioAction;
         auto &bar=layer->bar;
-        if (action==A::Fold) bar.expanded=!bar.expanded;
+        if (action==A::Fold) {
+            bar.expanded=!layer->studioBar().expanded();
+            if (bar.expanded) layer->details.preferred=D::None;
+        }
         else if (action==A::Draft || action==A::Final) bar.high=action==A::Final;
         else if (action==A::None || action==A::Surface) return;
         else if (!view->getCamera() || !dzApp->getRenderMgr() || dzApp->getRenderMgr()->isRendering())
@@ -444,10 +475,11 @@ class Controls : public QObject {
         auto &d=layer->details;
         if (!canEditDetails(a) || !d.enabled(a)) return;
         const auto bar=layer->detailBar();
-        if (a==D::Hand || a==D::Eyes || a==D::Physics) {
+        if (a==D::Hand || a==D::Eyes || a==D::Physics || a==D::Wardrobe) {
             d.preferred=a;
             if (a==D::Hand) d.handOpen=!bar.handExpanded();
             if (a==D::Eyes) d.eyesOpen=!bar.eyesExpanded();
+            if (a==D::Wardrobe) d.wardrobeOpen=!bar.wardrobeExpanded();
             if (a==D::Physics) {
                 d.physicsOpen=!bar.physicsExpanded();
                 physicsCheck.invalidate();
@@ -455,8 +487,21 @@ class Controls : public QObject {
             const auto next=layer->detailBar();
             if ((a==D::Hand && d.handOpen && !next.handExpanded())
                 || (a==D::Eyes && d.eyesOpen && !next.eyesExpanded())
+                || (a==D::Wardrobe && d.wardrobeOpen && !next.wardrobeExpanded())
                 || (a==D::Physics && d.physicsOpen && !next.physicsExpanded()))
                 tell(QStringLiteral("스튜디오 접기 또는 뷰포트 확대"));
+        } else if (a==D::Previous || a==D::Next) {
+            d.firstItem=bar.turnPage(a==D::Next);
+        } else if (a==D::All || DetailHud::piece(a)) {
+            QScopedValueRollback<bool> guard(changing,true);
+            const int index=a==D::All?-1:bar.itemIndex(a);
+            if (wardrobe.toggle(rig.actor,d.clothes,index)) {
+                if (d.indent) indentation.suspend();
+                dzScene->update();
+                if (d.indent) indentation.sync(rig,true);
+                physicsCheck.invalidate();
+            } else tell(QStringLiteral("의상과 표시 설정 확인"));
+            wardrobeCheck.invalidate();
         } else if (a==D::Contact) {
             d.contact=!d.contact;
             tell(d.contact?QStringLiteral("표면 접촉 켬 · 바닥과 소품"):QStringLiteral("표면 접촉 끔"));
@@ -832,7 +877,7 @@ class Controls : public QObject {
             if (!navigation.active() && !inViewport(watched,view->mapFromGlobal(wheel->globalPosition())))
                 return false;
             auto point=view->mapFromGlobal(wheel->globalPosition());
-            if (!navigation.active() && (StudioBar(view->size(),layer->hud,bar).hit(point)!=StudioAction::None
+            if (!navigation.active() && (layer->studioBar().hit(point)!=StudioAction::None
                 || layer->detailBar().hit(point)!=D::None)) {
                 e->accept();
                 return true;
@@ -889,7 +934,7 @@ class Controls : public QObject {
             if (detail!=D::None) hud.hovered=-1;
             layer->update();
         }
-        const auto hit=inside?StudioBar(view->size(),hud,bar).hit(local):StudioAction::None;
+        const auto hit=inside?layer->studioBar().hit(local):StudioAction::None;
         if (hit!=bar.hot) {
             bar.hot=hit;
             if (hit!=StudioAction::None) hud.hovered=-1;
@@ -985,8 +1030,12 @@ public:
             if (layer) { layer->bar.status.clear(); layer->update(); }
         });
         connect(dzScene,&DzScene::sceneClearStarting,this,[this]{
-            if (layer) layer->details.indent=false;
+            if (layer) {
+                layer->details.indent=false;
+                layer->details.clothes.clear();
+            }
             indentation.clear();
+            wardrobe.clear();
             studio.forget();
             physicsNotice.stop();
             physicsCheck.invalidate();
@@ -1018,6 +1067,7 @@ public:
         qApp->removeEventFilter(this);
         finish(false);
         indentation.clear();
+        wardrobe.clear();
         delete layer.data();
     }
 };
@@ -1051,5 +1101,5 @@ public:
 using DirectPosePlugin = direct::Plugin;
 DZ_CUSTOM_PLUGIN_DEFINITION(DirectPosePlugin);
 DZ_PLUGIN_AUTHOR("DAZ Quick");
-DZ_PLUGIN_VERSION(2,9,0,0);
-DZ_PLUGIN_DESCRIPTION(QStringLiteral("Pose figures, fingers and eyes, indent skin and clothing, snap to surfaces, simulate with dForce, navigate the camera and render PNGs with NVIDIA Iray."));
+DZ_PLUGIN_VERSION(2,10,0,0);
+DZ_PLUGIN_DESCRIPTION(QStringLiteral("Pose figures, fingers and eyes, toggle wardrobe items, indent skin and clothing, snap to surfaces, simulate with dForce, navigate the camera and render PNGs with NVIDIA Iray."));

@@ -28,7 +28,8 @@ Windows의 PowerShell 7에서 `V:\tools\daz-quick`을 작업 폴더로 사용한
 | 마우스 입력과 되돌리기 | [direct.cpp](../native/direct.cpp), [direct.def](../native/direct.def) |
 | 뷰포트 클릭 판정, 카메라 회전·이동·확대 | [direct_camera.h](../native/direct_camera.h), [direct.cpp](../native/direct.cpp) |
 | 스튜디오 막대와 입력 | [direct_studio_bar.h](../native/direct_studio_bar.h), [direct.cpp](../native/direct.cpp) |
-| 손가락·시선·물리 막대와 입력 | [direct_detail_bar.h](../native/direct_detail_bar.h), [direct.cpp](../native/direct.cpp) |
+| 손가락·시선·물리·의상 막대와 입력 | [direct_detail_bar.h](../native/direct_detail_bar.h), [direct.cpp](../native/direct.cpp) |
+| 의상 골격과 재질 면 구분, 인물별 표시와 실행 취소 | [direct_wardrobe.h](../native/direct_wardrobe.h) |
 | 드래그 중 소품 윗면 탐색과 접촉 보정 | [direct_surfaces.h](../native/direct_surfaces.h), [direct_snap.h](../native/direct_snap.h) |
 | 신체 눌림 대상, 월드 좌표 변형과 침투 깊이 | [direct_indent.h](../native/direct_indent.h), [direct_pressure.h](../native/direct_pressure.h), [direct_skin.h](../native/direct_skin.h) |
 | dForce 대상 판별과 실행, Iray와 공유하는 임시 설정 | [direct_dforce.h](../native/direct_dforce.h), [direct_settings.h](../native/direct_settings.h) |
@@ -153,6 +154,14 @@ Start-Process -FilePath (Join-Path $homeDir 'DAZStudio.exe') -WorkingDirectory $
 3. **전체**로 인물을 내린 뒤 양발을 고정한다. **골반**으로 바꿔 아래로 끌면서 휠로 좌판 쪽으로 옮긴다. 좌판과 등받이가 같은 소품에서도 좌판에 닿는지, 옆으로 밀 때 모서리를 뚫거나 발이 움직이지 않는지 검사한다.
 4. 촘촘히 나눈 천의 일부가 탁자 밖으로 나오게 놓는다. DAZ의 `DzAddDForceModifierDynamicSurfaceAction`으로 동적 표면을 추가한다. 첫 실행에서 DAZ가 장치용 커널 준비를 요청하면 준비가 끝난 뒤 결과를 확인한다. **시뮬레이션 실행** 전후로 천의 전체 정점을 읽어 상판 위 간격과 가장자리의 처짐을 측정한다.
 5. **시뮬레이션 초기화** 뒤 모든 정점을 계산 전과 대조한다. 두 명령 전후로 현재 시각, 활성 엔진, 설정값과 키 수, 인물과 뼈의 변환값, 실행 취소와 다시 실행 기록이 같은지 확인한다. 다시 실행할 항목을 미리 남겨 두고 실제로 복원되는지도 검사한다.
+
+### 의상 표시 검증
+
+1. `-Direct`로 빌드한 파일과 설치본의 해시를 대조한다. 별도 데스크톱에서 [실험 창](#lab) 하나만 열고 플러그인의 경로와 버전을 확인한다. [의상 판별 기준](pose.md#의상-표시)에 따라 보이는 항목과 실제 노드·면을 대조한다.
+2. 타샤의 다섯 항목을 하나씩 끄고 켠다. 일부만 보일 때 **의상**을 접고 **전체**를 눌러 모두 표시한 뒤 다시 눌러 모두 숨긴다. 원본과 평가한 메시의 숨긴 면 수를 구분한다. 재질별 수치의 비트열, 맵 경로, 키 수와 잠금 상태를 전환 전후로 대조한다. 타샤를 두 번 불러온 장면에서는 두 인물의 표시 상태가 독립적인지 확인한다.
+3. Genesis 9에 Base Shirt와 Base Shorts를 입힌다. 개별 전환과 **전체** 전환이 눈·속눈썹·눈썹·입 등에 영향을 주지 않는지 확인한다. 같은 구도에서 **Texture Shaded** 화면과 NVIDIA Iray 출력을 각각 비교한다. 타샤는 손목·목걸이·등의 끈을 비교한다.
+4. 손으로 옷을 누르고 **신체 눌림**을 켠다. 옷을 숨긴 결과와 그 상태에서 눌림을 껐다 켠 결과의 정점 좌표를 비교한다. `Ctrl+Z`·`Ctrl+Y`로 의상 전환과 직전 관절 조작을 차례로 오가며 표시 상태와 눌림이 함께 복원되는지 확인한다.
+5. 뷰포트 높이를 줄여 **의상**과 **물리 · 접촉**을 번갈아 펼친다. 방금 연 항목에 공간을 먼저 배정하는지, 다음 쪽에서 누른 항목과 실제 바뀐 의상이 같은지 확인한다. 장면을 비워 임시 변형이 남지 않았는지 확인하고 정상 종료한다.
 
 ### 신체 눌림 검증
 
