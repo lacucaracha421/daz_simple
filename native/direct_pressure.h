@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <execution>
 #include <vector>
 
 namespace direct::pressure {
@@ -23,6 +24,12 @@ struct Box {
     bool contains(V p,float pad=0) const {
         for (int i=0;i<3;++i) if (p[i]<lo[i]-pad || p[i]>hi[i]+pad) return false;
         return true;
+    }
+    Box expanded(float pad) const {
+        const V margin(pad,pad,pad);
+        Box result(lo-margin);
+        result.hi=hi+margin;
+        return result;
     }
 };
 
@@ -68,11 +75,15 @@ template<class Item> class Tree {
         }
     }
 public:
+    void reserve(size_t count) { items.reserve(count); }
     void add(const Item &item) { items.push_back(item); }
     void build() {
         nodes.clear();
-        if (!items.empty()) split(0,int(items.size()));
+        if (items.empty()) return;
+        nodes.reserve(items.size()/2+1);
+        split(0,int(items.size()));
     }
+    const Box *bounds() const { return nodes.empty()?nullptr:&nodes.front().box; }
     bool contains(V p,float pad=0) const { return !nodes.empty() && nodes[0].box.contains(p,pad); }
     template<class Query> void query(Query &q) const { if (!nodes.empty()) visit(0,q); }
 };
@@ -223,8 +234,16 @@ struct Blend {
 struct HandSurface {
     Tree<Triangle> mesh;
     Tree<SkinPoint> skin;
-    void sample(V p,V inward,float support,int material,bool fitted,Field &out) const {
-        if (!mesh.contains(p,2.5f) || inward.isNull()) return;
+    struct Probe {
+        V p,inward;
+        float support;
+        int material;
+        float depth=0;
+        bool buried=false;
+    };
+    void sample(Probe &probe,bool fitted) const {
+        const V p=probe.p;
+        auto &inward=probe.inward;
         if (fitted) {
             Compression direction{p};
             skin.query(direction);
@@ -234,19 +253,32 @@ struct HandSurface {
         mesh.query(hit);
         // Coarse faces and smoothed control cages round off the bottom of
         // the impression. Scale their allowance by the interpolation span.
-        const float margin=.065f+.06f*std::min(support,1.f);
+        const float margin=.065f+.06f*std::min(probe.support,1.f);
         if (hit.exitIn && hit.exitOut && hit.front>.0001f) {
             // A bounded margin for interpolation across the rim. Fade it
             // in on first contact; a near miss must never leave a dent.
-            const float depth=hit.front+std::min(margin,hit.front*.3f);
-            out.samples.add(Contact(p,inward,depth,support,material));
+            probe.depth=hit.front+std::min(margin,hit.front*.3f);
         } else if (!hit.exitIn && hit.front<2.5f) {
             const float skip=hit.front+.0005f;
             Crossings inside(p+inward*skip,inward);
             mesh.query(inside);
-            if (inside.exitIn && inside.exitOut && inside.front+skip<4.f)
-                out.buried.emplace_back(p,inward,inside.front+skip+margin,support,material);
+            if (inside.exitIn && inside.exitOut && inside.front+skip<4.f) {
+                probe.depth=inside.front+skip+margin;
+                probe.buried=true;
+            }
         }
+    }
+    void evaluate(std::vector<Probe> &probes,bool fitted,Field &out) const {
+        // Test copied points independently. Insert results in mesh order so
+        // neighbour tests and floating-point accumulation remain deterministic.
+        std::for_each(std::execution::par,probes.begin(),probes.end(),
+                      [&](Probe &probe){ sample(probe,fitted); });
+        for (const auto &q:probes) if (q.depth) {
+            Contact c(q.p,q.inward,q.depth,q.support,q.material);
+            if (q.buried) out.buried.push_back(c);
+            else out.samples.add(c);
+        }
+        out.build();
     }
 };
 

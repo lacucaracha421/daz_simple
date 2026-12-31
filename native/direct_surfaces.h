@@ -71,6 +71,7 @@ class SurfaceScene {
     };
     std::vector<Triangle> triangles;
     std::vector<Branch> tree;
+    float highest=0; // The floor is always a candidate.
 
     void add(V a,V b,V c) {
         if (std::max({a.y(),b.y(),c.y()})<=0) return;
@@ -143,8 +144,14 @@ public:
             }
             if (!attached && !dforce::type(dforce::modifier(node->getObject()))) cache(node);
         }
-        if (!triangles.empty()) split(0,int(triangles.size()));
+        if (!triangles.empty()) {
+            split(0,int(triangles.size()));
+            highest=tree.front().box.top;
+        }
     }
+    // Even the tallest prop cannot improve the current contact above
+    // this band. Use the same subtraction as Bounds::possible at ties.
+    bool possible(float y,const Support &best) const { return highest-y>best.rise; }
     void sample(V p,V previous,Support &best) const {
         best.consider(p,0,false);
         if (!tree.empty()) query(0,p,previous,best);

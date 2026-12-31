@@ -5,9 +5,14 @@
 #include "dzundostack.h"
 #include "dzerrorcodes.h"
 #include "dzpresentation.h"
+#include "dzfacetshape.h"
 #include <QElapsedTimer>
+#include <QMutex>
 #include <QScopedValueRollback>
+#include <atomic>
+#include <execution>
 #include <memory>
+#include <numeric>
 
 namespace direct::pressure {
 
@@ -16,6 +21,34 @@ using Mask=std::vector<unsigned char>;
 struct Regions {
     Mask blocked;
     std::vector<unsigned short> material;
+    std::array<std::vector<int>,2> handFaces;
+    std::vector<int> first,incident;
+
+    // Build the vertex-to-face index once. Keep hidden faces in the index:
+    // their visibility (unlike their connectivity) can change with a pose.
+    void index(DzFacetMesh *mesh,bool hands) {
+        const int n=int(blocked.size()),count=mesh->getNumFacets();
+        const auto *faces=mesh->getFacetsPtr();
+        first.resize(n+1);
+        for (int i=0;i<count;++i) {
+            const auto &v=faces[i].m_vertIdx;
+            const int size=faces[i].isQuad()?4:3;
+            int group=hands?3:0;
+            for (int j=0;j<size;++j) {
+                if (v[j]<0 || v[j]>=n) { group=0; continue; }
+                group&=blocked[v[j]];
+                ++first[v[j]];
+            }
+            if (group==1 || group==2) handFaces[group-1].push_back(i);
+        }
+        std::partial_sum(first.begin(),first.end(),first.begin());
+        incident.resize(first.back());
+        for (int i=count-1;i>=0;--i) {
+            const auto &v=faces[i].m_vertIdx;
+            for (int j=0,size=faces[i].isQuad()?4:3;j<size;++j)
+                if (v[j]>=0 && v[j]<n) incident[--first[v[j]]]=i;
+        }
+    }
 };
 
 inline Parts targets(const Rig &rig) {
@@ -76,6 +109,70 @@ inline Regions regions(const Rig &rig,DzFigure *part,DzFacetMesh *mesh) {
     return result;
 }
 
+struct Topology {
+    int vertices=0,facets=0,level=0,set=0;
+    Topology()=default;
+    explicit Topology(const DzFacetMesh *mesh) :
+        vertices(mesh->getNumVertices()),facets(mesh->getNumFacets()),
+        level(mesh->getCurrentSubDivisionLevel()),set(mesh->getActiveTopologySet()) {}
+    bool matches(const DzFacetMesh *mesh) const {
+        return mesh && vertices==mesh->getNumVertices() && facets==mesh->getNumFacets()
+            && level==mesh->getCurrentSubDivisionLevel() && set==mesh->getActiveTopologySet();
+    }
+};
+
+// One entry per visible part, owned by BodyIndent on the main thread.
+// Rebuilding the posed vertex buffer alone does not change the regions.
+struct PartCache : QObject {
+    QPointer<DzFigure> owner;
+    QPointer<DzSkeleton> actor;
+    QPointer<DzSkinBinding> skin;
+    QPointer<DzFacetMesh> base;
+    std::array<QPointer<DzBone>,4> joints;
+    Topology control,surface;
+    Regions cage,subdivided;
+    std::vector<int> local;
+    std::shared_ptr<std::atomic_bool> valid=std::make_shared<std::atomic_bool>(true);
+
+    static auto arms(const Rig &rig) {
+        std::array<QPointer<DzBone>,4> result;
+        for (int side=0;side<2;++side) if (rig.limbs[side].valid()) {
+            result[side*2]=rig.limbs[side].tip;
+            result[side*2+1]=rig.limbs[side].lower;
+        }
+        return result;
+    }
+    PartCache(const Rig &rig,DzFigure *part,DzFacetMesh *source,DzFacetMesh *mesh) :
+        owner(part),actor(rig.actor),skin(part->getSkinBinding()),base(source),joints(arms(rig)),
+        control(source),surface(mesh),cage(regions(rig,part,source)) {
+        if (surface.vertices!=control.vertices) subdivided=regions(rig,part,mesh);
+        visible().index(mesh,part==actor);
+        auto expire=[flag=valid] { flag->store(false); };
+        auto *obj=part->getObject();
+        connect(part,&DzSkeleton::followTargetChanged,this,expire,Qt::DirectConnection);
+        connect(part,&DzFigure::graftListChanged,this,expire,Qt::DirectConnection);
+        connect(obj,&DzObject::currentShapeSwitched,this,expire,Qt::DirectConnection);
+        connect(obj,&DzObject::shapeTopologyChanged,this,expire,Qt::DirectConnection);
+        connect(obj,&DzObject::cachedTopologyChanged,this,expire,Qt::DirectConnection);
+        connect(obj,&DzObject::materialListChanged,this,expire,Qt::DirectConnection);
+        connect(source,&DzVertexMesh::topologyChanged,this,expire,Qt::DirectConnection);
+        connect(source,&QObject::destroyed,this,expire,Qt::DirectConnection);
+        connect(obj->getCurrentShape(),&DzShape::subdivisonChanged,this,expire,Qt::DirectConnection);
+        if (skin) {
+            connect(skin,&QObject::destroyed,this,expire,Qt::DirectConnection);
+            connect(skin,&DzSkinBinding::boneBindingListChanged,this,expire,Qt::DirectConnection);
+            connect(skin,&DzSkinBinding::weightsChanged,this,expire,Qt::DirectConnection);
+            connect(skin,&DzSkinBinding::weightListChanged,this,expire,Qt::DirectConnection);
+        }
+    }
+    Regions &visible() { return subdivided.blocked.empty()?cage:subdivided; }
+    bool matches(const Rig &rig,DzFigure *part,DzFacetMesh *source,DzFacetMesh *mesh) const {
+        return valid->load() && owner==part && actor==rig.actor && skin==part->getSkinBinding()
+            && base==source && joints==arms(rig) && control.matches(source) && surface.matches(mesh);
+    }
+};
+using Cache=std::vector<std::unique_ptr<PartCache>>;
+
 struct Surface {
     DzFacetMesh *mesh;
     const DzPnt3 *points;
@@ -93,60 +190,85 @@ struct Surface {
         }
         return hidden && mesh->isFacetHidden(i)?0:size;
     }
-    void colliders(const Mask &mask,std::array<HandSurface,2> &hands) const {
-        for (int i=0;i<count;++i) {
-            const auto &v=faces[i].m_vertIdx;
-            if (v[0]<0 || v[0]>=n || !(mask[v[0]]&3)) continue;
-            const int size=corners(i);
-            if (!size) continue;
-            int group=3;
-            for (int j=0;j<size;++j) group&=mask[v[j]];
-            if (group!=1 && group!=2) continue;
-            auto &tree=hands[group-1].mesh;
-            const V a=point(v[0]),c=point(v[2]);
-            tree.add({a,point(v[1]),c});
-            if (size==4) tree.add({a,c,point(v[3])});
+    void colliders(const Regions &region,std::array<HandSurface,2> &hands) const {
+        for (int side=0;side<2;++side) {
+            auto &tree=hands[side].mesh;
+            tree.reserve(2*region.handFaces[side].size());
+            for (int i:region.handFaces[side]) {
+                const int size=corners(i);
+                if (!size) continue;
+                const auto &v=faces[i].m_vertIdx;
+                const V a=point(v[0]),c=point(v[2]);
+                tree.add({a,point(v[1]),c});
+                if (size==4) tree.add({a,c,point(v[3])});
+            }
         }
-        for (auto &h:hands) h.mesh.build();
+        std::for_each(std::execution::par,hands.begin(),hands.end(),[](HandSurface &h){h.mesh.build();});
     }
 
-    void sample(const Regions &region,HandSurface &hand,int side,bool fitted,Field &field) const {
+    void sample(PartCache &cache,HandSurface &hand,int side,bool fitted,bool needSkin,Field &field) const {
+        if (!hand.mesh.bounds()) return;
+        const Box bounds=hand.mesh.bounds()->expanded(4.f);
+        const auto &region=cache.visible();
         const auto &mask=region.blocked;
         const int exclude=3|(4<<side);
-        Mask local(n);
-        int candidates=0;
-        for (int i=0;i<n;++i) {
-            if (!(mask[i]&exclude) && hand.mesh.contains(point(i),4.f)) { local[i]=1; ++candidates; }
+        std::vector<int> candidates;
+        for (int i=0;i<n;++i)
+            if (!(mask[i]&exclude) && bounds.contains(point(i))) candidates.push_back(i);
+        if (candidates.empty()) return;
+        auto &local=cache.local;
+        local.resize(n,-1);
+        std::vector<V> normal(candidates.size());
+        // Accumulate each adjacent face once, in the original mesh order.
+        std::vector<quint64> touched((count+63)/64);
+        for (int j=0;j<int(candidates.size());++j) {
+            const int i=candidates[j];
+            local[i]=j;
+            for (int k=region.first[i];k<region.first[i+1];++k) {
+                const int f=region.incident[k];
+                touched[f/64]|=quint64(1)<<(f%64);
+            }
         }
-        if (!candidates) return;
-        std::vector<V> normal(n);
         struct Patch { int face; float length; };
         std::vector<Patch> coarse;
-        for (int i=0;i<count;++i) {
-            const auto &v=faces[i].m_vertIdx;
-            const int size=corners(i);
-            if (!size) continue;
-            int active=0;
-            for (int j=0;j<size;++j) active+=local[v[j]];
-            if (!active) continue;
-            const V a=point(v[0]),b=point(v[1]),c=point(v[2]),d=size==4?point(v[3]):a;
-            const V inward=cross(d-b,c-a);
-            for (int j=0;j<size;++j) normal[v[j]]+=inward;
+        for (int word=0;word<int(touched.size());++word) {
+            for (auto bits=touched[word];bits;bits&=bits-1) {
+                const int i=word*64+qCountTrailingZeroBits(bits);
+                const auto &v=faces[i].m_vertIdx;
+                const int size=corners(i);
+                if (!size) continue;
+                const V a=point(v[0]),b=point(v[1]),c=point(v[2]),d=size==4?point(v[3]):a;
+                const V inward=cross(d-b,c-a);
+                bool complete=true;
+                for (int j=0;j<size;++j) {
+                    const int index=local[v[j]];
+                    if (index>=0) normal[index]+=inward;
+                    else complete=false;
+                }
 
-            // On coarse garments a fingertip can cross a face without
-            // enclosing a corner. Support the contact out to its cage edge.
-            if (active!=size) continue;
-            const float span=std::max({(a-b).lengthSquared(),(b-c).lengthSquared(),
-                                       (c-d).lengthSquared(),(d-a).lengthSquared()});
-            if (span>1.f) coarse.push_back({i,std::sqrt(span)});
+                // On coarse garments a fingertip can cross a face without
+                // enclosing a corner. Support the contact out to its cage edge.
+                if (!complete) continue;
+                const float span=std::max({(a-b).lengthSquared(),(b-c).lengthSquared(),
+                                           (c-d).lengthSquared(),(d-a).lengthSquared()});
+                if (span>1.f) coarse.push_back({i,std::sqrt(span)});
+            }
         }
         // The subdivision stencil averages adjacent control points. Keep
         // the core wide enough to support an isolated fingertip at a seam.
         const float support=mesh->getCurrentSubDivisionLevel()>0?.75f:0.f;
-        for (int i=0;i<n;++i) if (local[i]) {
-            normal[i].normalize();
-            if (!fitted && !normal[i].isNull()) hand.skin.add({point(i),normal[i]});
-            hand.sample(point(i),normal[i],support,region.material[i],fitted,field);
+        std::vector<HandSurface::Probe> probes;
+        probes.reserve(candidates.size());
+        auto add=[&](V p,V inward,float core,int material) {
+            if (hand.mesh.contains(p,2.5f) && !inward.isNull())
+                probes.push_back({p,inward,core,material});
+        };
+        if (needSkin) hand.skin.reserve(candidates.size());
+        for (size_t j=0;j<candidates.size();++j) {
+            const int i=candidates[j];
+            normal[j].normalize();
+            if (needSkin && !normal[j].isNull()) hand.skin.add({point(i),normal[j]});
+            add(point(i),normal[j],support,region.material[i]);
         }
         // Interpolate the area-weighted directions along the actual mesh.
         // A flat normal per triangle can fold a coarse rim over its neighbour.
@@ -164,27 +286,123 @@ struct Surface {
                 auto interpolate=[&](V a,V b,V c,V d) {
                     return quad?(a+(b-a)*s)*(1-t)+(d+(c-d)*s)*t:a+(b-a)*s+(c-a)*t;
                 };
-                const V dir=interpolate(normal[v[0]],normal[v[1]],normal[v[2]],normal[last]);
-                hand.sample(interpolate(a,b,c,d),dir.normalized(),core,faces[i].m_materialIdx,fitted,field);
+                const V dir=interpolate(normal[local[v[0]]],normal[local[v[1]]],
+                                        normal[local[v[2]]],normal[local[last]]);
+                add(interpolate(a,b,c,d),dir.normalized(),core,faces[i].m_materialIdx);
             }
         }
-        if (!fitted) hand.skin.build();
-        field.build();
+        for (int i:candidates) local[i]=-1;
+        if (needSkin) hand.skin.build();
+        hand.evaluate(probes,fitted,field);
     }
 };
 
+// The shape's base geometry is in bind pose. For SubD, copy the posed
+// world-space cage just before DAZ replaces it with the display mesh.
+// Garment smoothing can deliver both a raw and a settled cage.
+struct Capture {
+    QMutex mutex;
+    std::vector<V> first,last;
+    void read(const DzVertexMesh *mesh) {
+        if (!mesh || !mesh->getVerticesPtr()) return;
+        QMutexLocker guard(&mutex);
+        auto &points=first.empty()?first:last;
+        points.resize(mesh->getNumVertices());
+        const auto *data=mesh->getVerticesPtr();
+        for (size_t i=0;i<points.size();++i) points[i]=V(data[i][0],data[i][1],data[i][2]);
+    }
+};
+using Captures=std::vector<std::shared_ptr<Capture>>;
+
 struct Target {
-    Regions control,surface;
+    struct Change { int index; V delta; };
+    struct Fitted {
+        int index,material,mask;
+        V raw,settled,rawDelta,settledDelta;
+    };
+    std::shared_ptr<std::atomic_bool> valid;
+    Topology control;
     std::array<Field,2> fields;
+    std::vector<Change> changes;
+    std::vector<Fitted> fitted;
 };
 
 struct Frame {
     Parts parts;
     std::vector<Target> targets;
-    bool prepare(const Rig &rig,const Parts &figures) {
+
+    V displacement(size_t part,V p,int material,int mask) const {
+        Blend blend(p,material,part==0);
+        for (int side=0;side<2;++side) {
+            if (mask&(4<<side)) continue;
+            blend.covered=false;
+            targets[part].fields[side].samples.query(blend);
+            // Transfer the impression only to layers behind the garment.
+            blend.covered=true;
+            for (size_t j=1;j<targets.size();++j)
+                if (j!=part) targets[j].fields[side].samples.query(blend);
+        }
+        return blend.delta();
+    }
+
+    bool bake(size_t part,const PartCache &cache,const std::shared_ptr<Capture> &capture) {
+        auto &target=targets[part];
+        target.valid=cache.valid;
+        target.control=cache.control;
+        const int count=target.control.vertices;
+        std::vector<Box> bounds;
+        for (size_t j=0;j<targets.size();++j) {
+            if (!j && part) continue;
+            for (const auto &field:targets[j].fields)
+                if (auto *b=field.samples.bounds()) bounds.push_back(b->expanded(j==part?0.f:4.f));
+        }
+        if (bounds.empty()) return true;
+        auto inRange=[&](V p) {
+            for (const auto &box:bounds) if (box.contains(p)) return true;
+            return false;
+        };
+        std::vector<V> raw,settled;
+        if (capture) {
+            QMutexLocker guard(&capture->mutex);
+            raw.swap(capture->first);
+            settled.swap(capture->last);
+        }
+        auto *mesh=parts[part]->getObject()->getCachedGeom();
+        if (raw.empty() && (!mesh || mesh->getNumVertices()!=count || !mesh->getVerticesPtr()))
+            return false;
+        if ((!raw.empty() && raw.size()!=size_t(count)) ||
+            (!settled.empty() && settled.size()!=size_t(count))) return false;
+        const auto *data=raw.empty()?mesh->getVerticesPtr():nullptr;
+        const auto &region=cache.cage;
+        for (int i=0;i<count;++i) {
+            const int mask=region.blocked[i];
+            if (mask&3) continue;
+            const V p=data?V(data[i][0],data[i][1],data[i][2]):raw[i];
+            const V q=settled.empty()?p:settled[i];
+            if (!inRange(p) && (q==p || !inRange(q))) continue;
+            const int material=region.material[i];
+            if (part) {
+                target.fitted.push_back({i,material,mask,p,q});
+            } else {
+                const V delta=displacement(part,p,material,mask);
+                if (!delta.isNull()) target.changes.push_back({i,delta});
+            }
+        }
+        // Each fitted point is independent. Only immutable pressure fields
+        // and copied coordinates are read by the workers, never SDK objects.
+        std::for_each(std::execution::par,target.fitted.begin(),target.fitted.end(),
+            [&](Target::Fitted &f) {
+                f.rawDelta=displacement(part,f.raw,f.material,f.mask);
+                f.settledDelta=f.raw==f.settled?f.rawDelta:displacement(part,f.settled,f.material,f.mask);
+            });
+        return true;
+    }
+
+    bool prepare(const Rig &rig,const Parts &figures,Cache &cache,const Captures &captures) {
         std::array<HandSurface,2> hands;
         parts=figures;
         targets.resize(parts.size());
+        cache.resize(parts.size());
         for (size_t i=0;i<parts.size();++i) {
             auto *part=parts[i].data();
             if (!part || !part->getObject()) return false;
@@ -193,47 +411,44 @@ struct Frame {
             auto *shape=obj->getCurrentShape();
             auto *cage=shape?qobject_cast<DzFacetMesh*>(shape->getGeometry()):nullptr;
             auto *mesh=qobject_cast<DzFacetMesh*>(obj->getCachedGeom());
-            if (!mesh || !cage || !mesh->getVerticesPtr() || !mesh->getFacetsPtr()) {
+            if (!mesh || !cage || !mesh->getVerticesPtr() || !mesh->getFacetsPtr() || !cage->getFacetsPtr()) {
+                cache[i].reset();
                 if (!i) return false;
                 continue;
             }
-            auto &target=targets[i];
-            target.control=regions(rig,part,cage);
-            if (mesh->getNumVertices()!=cage->getNumVertices()) target.surface=regions(rig,part,mesh);
-            const auto &mask=target.surface.blocked.empty()?target.control:target.surface;
+            auto &entry=cache[i];
+            if (!entry || !entry->matches(rig,part,cage,mesh))
+                entry=std::make_unique<PartCache>(rig,part,cage,mesh);
             const Surface surface(mesh);
-            if (!i) surface.colliders(mask.blocked,hands);
+            if (!i) surface.colliders(entry->visible(),hands);
             for (int side=0;side<2;++side)
-                surface.sample(mask,hands[side],side,i!=0,target.fields[side]);
+                surface.sample(*entry,hands[side],side,i!=0,!i && parts.size()>1,targets[i].fields[side]);
         }
+        // All layers must be sampled before transferring their pressure.
+        for (size_t i=0;i<parts.size();++i)
+            if (cache[i] && !bake(i,*cache[i],captures[i])) return false;
         return true;
     }
+
     void apply(DzVertexMesh &geom,DzNode &node) const {
         size_t part=0;
         while (part<parts.size() && parts[part]!=&node) ++part;
         if (part==parts.size()) return;
         const auto &target=targets[part];
-        const int n=geom.getNumVertices();
-        const auto &region=n==int(target.control.blocked.size())?target.control:target.surface;
-        const auto &mask=region.blocked;
+        if (!target.valid || !target.valid->load() || !target.control.matches(qobject_cast<DzFacetMesh*>(&geom)))
+            return;
         auto *vertices=geom.getVerticesPtr();
-        if (!vertices || int(mask.size())!=n) return;
-        for (int i=0;i<n;++i) {
-            if (mask[i]&3) continue;
-            auto &v=vertices[i];
-            Blend blend({v[0],v[1],v[2]},region.material[i],part==0);
-            for (int side=0;side<2;++side) {
-                if (mask[i]&(4<<side)) continue;
-                blend.covered=false;
-                target.fields[side].samples.query(blend);
-                // Transfer the impression only to layers behind the garment.
-                blend.covered=true;
-                for (size_t j=1;j<targets.size();++j)
-                    if (j!=part) targets[j].fields[side].samples.query(blend);
-            }
-            if (!blend.depth) continue;
-            const V delta=blend.delta();
-            for (int k=0;k<3;++k) v[k]+=delta[k];
+        if (!vertices) return;
+        for (const auto &change:target.changes)
+            for (int k=0;k<3;++k) vertices[change.index][k]+=change.delta[k];
+        for (const auto &f:target.fitted) {
+            auto &v=vertices[f.index];
+            const V p(v[0],v[1],v[2]);
+            // Collision fitting can change a few points again when the
+            // underlying skin moves. Re-evaluate only those local samples.
+            const V delta=p==f.raw?f.rawDelta:p==f.settled?f.settledDelta:
+                displacement(part,p,f.material,f.mask);
+            if (!delta.isNull()) for (int k=0;k<3;++k) v[k]+=delta[k];
         }
     }
 };
@@ -259,6 +474,8 @@ namespace direct {
 class BodyIndent {
     QPointer<pressure::Modifier> modifier;
     pressure::Parts parts;
+    pressure::Cache cache;
+    pressure::Captures captures;
     int undoIndex=-1;
     bool pending=false,busy=false;
     QElapsedTimer settling;
@@ -270,6 +487,18 @@ class BodyIndent {
         listeners.clear();
         settling.invalidate();
         outstanding=0;
+    }
+    void captureCages() {
+        captures.assign(parts.size(),nullptr);
+        for (size_t i=0;i<parts.size();++i) {
+            auto *obj=parts[i]->getObject();
+            auto *shape=qobject_cast<DzFacetShape*>(obj->getCurrentShape());
+            if (!i && shape && !shape->isSubDivisionActive()) continue;
+            auto capture=std::make_shared<pressure::Capture>();
+            captures[i]=capture;
+            listeners.push_back(QObject::connect(obj,&DzObject::aboutToFinalize,modifier,
+                [capture](const DzVertexMesh *mesh){capture->read(mesh);},Qt::DirectConnection));
+        }
     }
     // The standard Mesh Smoothing modifier completes collision fitting
     // asynchronously. After clearing a previous impression, wait for its
@@ -304,6 +533,8 @@ public:
     }
     void clear() {
         stopWaiting();
+        cache.clear();
+        captures.clear();
         if (!modifier && parts.empty()) return;
         DzUndoStackLock lock;
         if (modifier) {
@@ -320,7 +551,8 @@ public:
         if (busy || !dzScene || dzScene->isLoading() || dzScene->isClearing() || dzUndoStack->isInUndoRedo())
             return false;
         const auto next=enabled?pressure::targets(rig):pressure::Parts{};
-        const bool changed=!modifier || pending || next!=parts || undoIndex!=dzUndoStack->getCurrentIndex();
+        const bool changed=!modifier || pending || next!=parts || undoIndex!=dzUndoStack->getCurrentIndex()
+            || std::any_of(cache.begin(),cache.end(),[](const auto &c){return c && !c->valid->load();});
         if (enabled && modifier && !changed) {
             if (!waiting()) return true;
             // Some smoothing configurations have no deferred work.
@@ -333,7 +565,7 @@ public:
             return !enabled;
         }
         for (const auto &p:next) if (p->getObject()->isBuildingGeom()) return false;
-        stopWaiting();
+        if (changed) stopWaiting();
         if (!modifier) {
             modifier=new pressure::Modifier;
             if (dzScene->addWSModifier(modifier)!=DZ_NO_ERROR) {
@@ -351,7 +583,10 @@ public:
             if (parts!=next) {
                 invalidate();
                 parts=next;
+                cache.clear();
             }
+            for (auto &entry:cache) if (entry && !entry->valid->load()) entry.reset();
+            captureCages();
             invalidate();
             dzScene->update();
             waitForClothes();
@@ -360,7 +595,9 @@ public:
             if (waiting()) return true;
         }
         auto frame=std::make_shared<pressure::Frame>();
-        if (!frame->prepare(rig,parts)) { clear(); return false; }
+        if (!frame->prepare(rig,parts,cache,captures)) { clear(); return false; }
+        stopWaiting();
+        captures.clear();
         std::atomic_store(&modifier->frame,std::shared_ptr<const pressure::Frame>(std::move(frame)));
         invalidate();
         dzScene->update();

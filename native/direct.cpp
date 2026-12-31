@@ -718,7 +718,7 @@ class Controls : public QObject {
                 result=apply(point);
                 dzScene->update();
                 return drag>=0 && validDrag();
-            },reached);
+            },reached,apply);
             if (drag<0) { changing=false; return; }
             snap=std::move(active);
             if (!valid) {
@@ -1051,5 +1051,5 @@ public:
 using DirectPosePlugin = direct::Plugin;
 DZ_CUSTOM_PLUGIN_DEFINITION(DirectPosePlugin);
 DZ_PLUGIN_AUTHOR("DAZ Quick");
-DZ_PLUGIN_VERSION(2,8,0,0);
+DZ_PLUGIN_VERSION(2,9,0,0);
 DZ_PLUGIN_DESCRIPTION(QStringLiteral("Pose figures, fingers and eyes, indent skin and clothing, snap to surfaces, simulate with dForce, navigate the camera and render PNGs with NVIDIA Iray."));
