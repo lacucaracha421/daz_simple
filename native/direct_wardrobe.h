@@ -60,9 +60,11 @@ struct Item {
     int zone; // Nonnegative values are ordinary material group indices.
     QPointer<DzSkeleton> follower;
     bool shown;
-    bool incomplete() const { return !shown && (zone==Pants || zone==Shoes); }
+    bool missingSkin=false;
+    bool incomplete() const { return !shown && missingSkin; }
     bool operator==(const Item &other) const {
-        return label==other.label && zone==other.zone && follower==other.follower && shown==other.shown;
+        return label==other.label && zone==other.zone && follower==other.follower && shown==other.shown
+            && missingSkin==other.missingSkin;
     }
 };
 using Items=QVector<Item>;
@@ -78,18 +80,23 @@ inline DzFacetMesh *geometry(DzSkeleton *actor) {
 // but only the watch is bound to the left forearm. No posed-coordinate cuts.
 struct Tasha {
     DzMaterialFaceGroup *cloth,*patch,*accessories,*necklace;
+    DzMaterialFaceGroup *genitals,*body,*legs;
     int forearm=-1;
     explicit Tasha(DzFacetMesh *mesh) :
         cloth(mesh->findMaterialGroup("Tasha_MI_NC003_Cloth01_02")),
         patch(mesh->findMaterialGroup("Tasha_MI_NC001_Patch01")),
         accessories(mesh->findMaterialGroup("Tasha_MI_NC003_Acce01_01")),
-        necklace(mesh->findMaterialGroup("Tasha_MI_NC003_Acce01_01_001")) {
+        necklace(mesh->findMaterialGroup("Tasha_MI_NC003_Acce01_01_001")),
+        genitals(mesh->findMaterialGroup("Tasha_Genitals")),
+        body(mesh->findMaterialGroup("Tasha_Body")),
+        legs(mesh->findMaterialGroup("Tasha_Legs")) {
         if (accessories) mesh->findFaceGroup("l_forearm",&forearm);
     }
     bool matches() const {
         return cloth && patch && accessories && necklace && forearm>=0 && patch->count() && cloth->count()
             && cloth->getIndex(0)<patch->getIndex(0) && cloth->getMaxIndex()>patch->getMaxIndex();
     }
+    bool complete() const { return genitals && genitals->count()>0; }
     int zone(DzFaceGroup *group,const DzFacet &face,int index) const {
         if (group==cloth) return index<patch->getIndex(0)?Pants:Top;
         if (group==patch) return Pants;
@@ -107,6 +114,31 @@ struct Mask {
         const Tasha t(mesh);
         const bool split=t.matches();
         const auto *data=mesh->getFacetsPtr();
+        if (split && t.complete() && !zones.contains(Pants)) {
+            // Classify once on the source cage in DAZ rest-space centimeters.
+            // The waistband opening, lower legs and feet stay intact in every pose.
+            faces->addIndices(t.genitals);
+            const auto *points=mesh->getVerticesPtr();
+            auto cover=[&](DzMaterialFaceGroup *group,auto inside) {
+                if (!group || !data || !points) return;
+                for (int j=0;j<group->count();++j) {
+                    const int f=group->getIndex(j);
+                    if (f<0 || f>=facets) continue;
+                    const auto &face=data[f];
+                    const int size=face.isQuad()?4:3;
+                    float y=0;
+                    int k=0;
+                    for (;k<size;++k) {
+                        const int v=face.m_vertIdx[k];
+                        if (v<0 || v>=vertices) break;
+                        y+=points[v][1];
+                    }
+                    if (k==size && inside(y/size)) faces->addIndex(f);
+                }
+            };
+            cover(t.body,[](float y){return y<92.24f;});
+            cover(t.legs,[](float y){return y>67.24f;});
+        }
         for (int i=0;i<mesh->getNumMaterialGroups();++i) {
             auto *group=mesh->getMaterialGroup(i);
             if (!group || !data) continue;
@@ -147,13 +179,15 @@ public:
 
 class Wardrobe final : public QObject {
     QVector<QPointer<Layer>> layers;
+    bool enabled=true;
     Layer *find(DzSkeleton *actor,DzFacetMesh *source) const {
         for (const auto &layer:layers)
             if (layer && layer->actor==actor && layer->source==source) return layer.data();
         return nullptr;
     }
     bool set(DzSkeleton *actor,DzFacetMesh *source,const Snapshot &state) {
-        if (!actor || !source || !dzScene || !actor->isInScene() || geometry(actor)!=source) return false;
+        if (!enabled || !actor || !source || !dzScene || !actor->isInScene() || geometry(actor)!=source)
+            return false;
         DzUndoStackLock lock;
         auto *layer=find(actor,source);
         if (!state) {
@@ -181,6 +215,24 @@ class Wardrobe final : public QObject {
         void redo() override { if (owner) owner->set(actor,mesh,after); }
     };
 public:
+    void setEnabled(bool value) {
+        enabled=value;
+        if (!enabled) clear();
+    }
+    void syncScene() {
+        if (!enabled || !dzScene || dzScene->isLoading() || dzScene->isClearing() || dzUndoStack->isInUndoRedo())
+            return;
+        // Selection does not determine which figures participate in a render.
+        // set() locks the undo stack for each new per-actor modifier.
+        for (int i=0;i<dzScene->getNumSkeletons();++i) {
+            auto *actor=dzScene->getSkeleton(i);
+            auto *mesh=geometry(actor);
+            if (!mesh || find(actor,mesh)) continue;
+            const Tasha t(mesh);
+            if (t.matches() && t.complete())
+                set(actor,mesh,std::make_shared<Mask>(mesh,QSet<int>{}));
+        }
+    }
     void clear(bool expiredOnly=false) {
         if (layers.isEmpty()) return;
         DzUndoStackLock lock;
@@ -206,14 +258,15 @@ public:
         if (!mesh) return result;
         auto *layer=find(actor,mesh);
         const auto state=layer?std::atomic_load(&layer->mask):Snapshot{};
-        auto add=[&](QString label,int zone) {
-            result.push_back({label,zone,nullptr,!state || !state->zones.contains(zone)});
+        auto add=[&](QString label,int zone,bool missingSkin=false) {
+            result.push_back({label,zone,nullptr,!state || !state->zones.contains(zone),missingSkin});
         };
         const Tasha t(mesh);
         if (t.matches()) {
             add(QStringLiteral("상의"),Top);
-            add(QStringLiteral("하의 · 골반과 허벅지 없음"),Pants);
-            add(QStringLiteral("신발 · 발목 아래 없음"),Shoes);
+            const bool legacy=!t.complete();
+            add(legacy?QStringLiteral("하의 · 골반과 허벅지 없음"):QStringLiteral("하의"),Pants,legacy);
+            add(legacy?QStringLiteral("신발 · 발목 아래 없음"):QStringLiteral("신발"),Shoes,legacy);
             add(QStringLiteral("손목시계"),Watch);
             add(QStringLiteral("목걸이"),Necklace);
         } else {
@@ -250,8 +303,9 @@ public:
             if (!item || item->isVisible()!=show) { action.cancel(); return false; }
         }
         if (before?before->zones!=zones:!zones.isEmpty()) {
-            Snapshot after=zones.isEmpty()?nullptr:std::make_shared<Mask>(mesh,zones);
-            if ((after && !after->faces->count()) || !set(actor,mesh,after)) {
+            Snapshot after=std::make_shared<Mask>(mesh,zones);
+            if (!after->faces->count()) after.reset();
+            if ((!after && !zones.isEmpty()) || !set(actor,mesh,after)) {
                 action.cancel();
                 return false;
             }

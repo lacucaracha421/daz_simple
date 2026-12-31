@@ -38,6 +38,7 @@ mapping={
 'Arms':('Tasha Arms D2.png',None),
 'Head':('Tasha Head D2.png',None),
 'Body':('Tasha Body D2.png',None),
+'Genitals':('Tasha Body D2.png',None),
 'Eyelashes':(None,'Lashes_TX_Sweet_Luisa9_O.jpg'),
 'Eyes':('EyesD.png',None),
 'Mouth':('G9F-MOUTH-DIF.jpg',None),

@@ -54,12 +54,7 @@ for ob in bpy.context.scene.objects:
     uvdata=me.uv_layers.active.data
     for poly in me.polygons:
         ma=me.materials[poly.material_index].name
-        if ma in ('EyeMoisture','Genitals'):continue
-        if ob.name=='Tasha G9 Mesh':
-            z=poly.center.z
-            # Retain both shins behind the asymmetric rolled-up trouser cuffs.
-            # Exclude feet inside shoes and all skin beneath the trousers.
-            if z<.06 or .39<z<.80 or (.39<z<.995 and abs(poly.center.x)<.25):continue
+        if ma=='EyeMoisture':continue
         if ma not in matlist:matlist.append(ma)
         p=[];part=defaultdict(float)
         loops=list(poly.loop_indices)

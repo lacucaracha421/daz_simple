@@ -241,9 +241,15 @@ class Controls : public QObject {
             }
             physicsCheck.start();
         }
+        const bool check=drag<0 && !detailDrag() && (!wardrobeCheck.isValid() || wardrobeCheck.elapsed()>=500
+            || wardrobeUndo!=dzUndoStack->getCurrentIndex());
+        if (check) {
+            wardrobe.syncScene();
+            wardrobeUndo=dzUndoStack->getCurrentIndex();
+            wardrobeCheck.start();
+        }
         if (!rig.actor || layer->hud.actor.isEmpty()) return;
-        if (drag<0 && !detailDrag() && (!wardrobeCheck.isValid() || wardrobeCheck.elapsed()>=500
-            || wardrobeUndo!=dzUndoStack->getCurrentIndex())) {
+        if (check) {
             // Morphs can be added or removed without changing the selection.
             expressions.bind(rig);
             auto next=wardrobe.items(rig.actor);
@@ -258,8 +264,6 @@ class Controls : public QObject {
                 d.clothes=std::move(next);
                 layer->update();
             }
-            wardrobeUndo=dzUndoStack->getCurrentIndex();
-            wardrobeCheck.start();
         }
         bool repaint=false;
         auto set=[&](auto &dst,auto value) {
@@ -411,6 +415,7 @@ class Controls : public QObject {
         auto *mgr=dzApp->getRenderMgr();
         QString name,error;
         if (mgr && available() && view && view->getCamera()) {
+            wardrobe.syncScene();
             if (layer->details.indent && indentation.sync(rig,true) && indentation.waiting()) {
                 QTimer::singleShot(33,this,&Controls::renderPng);
                 return;
@@ -1088,6 +1093,8 @@ class Controls : public QObject {
                 layer->details.indent=false;
                 indentation.sync(rig,false);
             }
+            wardrobe.setEnabled(hud.enabled);
+            wardrobeCheck.invalidate();
             toolChanged=true;
             hud.hovered=-1;
             refresh();
@@ -1156,8 +1163,10 @@ public:
             finish(false);
             indentation.request();
         });
-        if (auto *mgr=dzApp->getRenderMgr())
+        if (auto *mgr=dzApp->getRenderMgr()) {
+            connect(mgr,&DzRenderMgr::renderStarting,this,[this]{ wardrobe.syncScene(); });
             connect(mgr,&DzRenderMgr::renderFinished,this,[this]{ indentation.request(); });
+        }
         qApp->installEventFilter(this);
         timer.start(33);
     }
@@ -1200,5 +1209,5 @@ public:
 using DirectPosePlugin = direct::Plugin;
 DZ_CUSTOM_PLUGIN_DEFINITION(DirectPosePlugin);
 DZ_PLUGIN_AUTHOR("DAZ Quick");
-DZ_PLUGIN_VERSION(2,12,0,0);
+DZ_PLUGIN_VERSION(2,12,1,0);
 DZ_PLUGIN_DESCRIPTION(QStringLiteral("Pose figures, save and load poses, adjust fingers, gaze and facial expressions, toggle wardrobe items, indent skin and clothing, snap to surfaces, simulate with dForce, navigate the camera and render PNGs with NVIDIA Iray."));
