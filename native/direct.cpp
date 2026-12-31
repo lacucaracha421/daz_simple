@@ -362,6 +362,7 @@ class Controls : public QObject {
                 hud.message.clear();
                 hud.hovered=-1;
                 layer->details.firstItem=0;
+                layer->details.deleting.clear();
             }
             wardrobeCheck.invalidate();
             indentation.request();
@@ -387,6 +388,7 @@ class Controls : public QObject {
     }
     enum class Option { Pin, Level, Floor, Flatten, Mirror, Figure };
     void tell(const QString &message) {
+        layer->details.deleting.clear();
         layer->hud.message=message;
         notice.start(2200);
         layer->update();
@@ -455,7 +457,7 @@ class Controls : public QObject {
     bool canEditDetails(D a) const {
         auto *sim=dzApp->getSimulationMgr();
         return available() && !dirty && view && layer->hud.enabled && !layer->details.busy
-            && (a>=D::Physics || (rig.actor && rig.actor->isVisibleInViewport()))
+            && ((a>=D::Physics && a<=D::Clear) || (rig.actor && rig.actor->isVisibleInViewport()))
             && dzApp->getRenderMgr() && !dzApp->getRenderMgr()->isRendering()
             && (!sim || !sim->isSimulating());
     }
@@ -471,15 +473,61 @@ class Controls : public QObject {
         refresh();
         layer->update();
     }
+    void updateDeformation() {
+        const bool indent=layer->details.indent;
+        if (indent) indentation.suspend();
+        dzScene->update();
+        if (indent) indentation.sync(rig,true);
+    }
+    void poseCommand(D a,const DetailBar &bar) {
+        auto &d=layer->details;
+        QScopedValueRollback<bool> guard(changing,true);
+        if (a==D::Save) {
+            poses::Entry entry;
+            if (!poses::save(rig.actor,entry)) { tell(QStringLiteral("포즈 저장 실패")); return; }
+            if (d.posesOpen) d.saved.prepend(entry);
+            d.firstPose=0;
+            tell(QStringLiteral("포즈 저장 완료"));
+            return;
+        }
+        const int index=bar.poseIndex(a);
+        if (index<0 || index>=d.saved.size()) return;
+        const auto &entry=d.saved[index];
+        if (DetailHud::load(a)) {
+            bool changed=false;
+            const auto message=poses::load(rig.actor,entry,changed);
+            if (changed) {
+                updateDeformation();
+                markers();
+            }
+            tell(message);
+        } else if (entry.file!=d.deleting) {
+            tell(QStringLiteral("포즈 영구 삭제 · 확인 또는 Esc 취소"));
+            d.deleting=entry.file;
+            notice.start(4000);
+        } else if (poses::remove(entry)) {
+            d.saved.removeAt(index);
+            d.firstPose=std::clamp(d.firstPose,0,std::max(0,int(d.saved.size())-1));
+            d.hot=D::None;
+            tell(QStringLiteral("포즈 삭제 완료"));
+        } else tell(QStringLiteral("포즈 삭제 실패 · 파일 확인"));
+    }
     void detailCommand(D a) {
         auto &d=layer->details;
         if (!canEditDetails(a) || !d.enabled(a)) return;
         const auto bar=layer->detailBar();
-        if (a==D::Hand || a==D::Eyes || a==D::Physics || a==D::Wardrobe) {
+        if (a==D::Hand || a==D::Eyes || a==D::Physics || a==D::Wardrobe || a==D::Poses) {
             d.preferred=a;
             if (a==D::Hand) d.handOpen=!bar.handExpanded();
             if (a==D::Eyes) d.eyesOpen=!bar.eyesExpanded();
             if (a==D::Wardrobe) d.wardrobeOpen=!bar.wardrobeExpanded();
+            if (a==D::Poses) {
+                d.posesOpen=!bar.posesExpanded();
+                if (d.posesOpen) {
+                    d.saved=poses::entries();
+                    d.firstPose=0;
+                }
+            }
             if (a==D::Physics) {
                 d.physicsOpen=!bar.physicsExpanded();
                 physicsCheck.invalidate();
@@ -488,17 +536,20 @@ class Controls : public QObject {
             if ((a==D::Hand && d.handOpen && !next.handExpanded())
                 || (a==D::Eyes && d.eyesOpen && !next.eyesExpanded())
                 || (a==D::Wardrobe && d.wardrobeOpen && !next.wardrobeExpanded())
+                || (a==D::Poses && d.posesOpen && !next.posesExpanded())
                 || (a==D::Physics && d.physicsOpen && !next.physicsExpanded()))
                 tell(QStringLiteral("스튜디오 접기 또는 뷰포트 확대"));
         } else if (a==D::Previous || a==D::Next) {
             d.firstItem=bar.turnPage(a==D::Next);
+        } else if (a==D::PrevPose || a==D::NextPose) {
+            d.firstPose=bar.turnPoses(a==D::NextPose);
+        } else if (a==D::Save || DetailHud::load(a) || DetailHud::erase(a)) {
+            poseCommand(a,bar);
         } else if (a==D::All || DetailHud::piece(a)) {
             QScopedValueRollback<bool> guard(changing,true);
             const int index=a==D::All?-1:bar.itemIndex(a);
             if (wardrobe.toggle(rig.actor,d.clothes,index)) {
-                if (d.indent) indentation.suspend();
-                dzScene->update();
-                if (d.indent) indentation.sync(rig,true);
+                updateDeformation();
                 physicsCheck.invalidate();
             } else tell(QStringLiteral("의상과 표시 설정 확인"));
             wardrobeCheck.invalidate();
@@ -812,6 +863,21 @@ class Controls : public QObject {
         if (!layer || changing || layer->bar.rendering || layer->details.busy) return false;
         auto type=e->type();
         auto &bar=layer->bar;
+        if (!layer->details.deleting.isEmpty()) {
+            const bool escape=(type==QEvent::KeyPress || type==QEvent::ShortcutOverride)
+                && static_cast<QKeyEvent*>(e)->key()==Qt::Key_Escape;
+            if (escape || type==QEvent::ApplicationDeactivate || type==QEvent::MouseButtonPress) {
+                const bool confirm=type==QEvent::MouseButtonPress && view
+                    && DetailHud::erase(layer->detailBar().hit(view->mapFromGlobal(
+                        static_cast<QMouseEvent*>(e)->globalPosition())));
+                if (!confirm && type!=QEvent::ShortcutOverride) {
+                    layer->details.deleting.clear();
+                    layer->hud.message.clear();
+                    layer->update();
+                }
+                if (escape) { e->accept(); return true; }
+            }
+        }
         if (type==QEvent::ApplicationDeactivate || (type==QEvent::Hide && watched==view)) {
             bar.pressed=StudioAction::None;
             if (!detailDrag()) layer->details.pressed=D::None;
@@ -1043,7 +1109,11 @@ public:
         });
         notice.setSingleShot(true);
         connect(&notice,&QTimer::timeout,this,[this]{
-            if (layer) { layer->hud.message.clear(); layer->update(); }
+            if (layer) {
+                layer->details.deleting.clear();
+                layer->hud.message.clear();
+                layer->update();
+            }
         });
         QObject::connect(&timer,&QTimer::timeout,this,&Controls::refresh);
         QObject::connect(main->getViewportMgr(),&DzViewportMgr::activeToolSwitched,this,[this]{
@@ -1101,5 +1171,5 @@ public:
 using DirectPosePlugin = direct::Plugin;
 DZ_CUSTOM_PLUGIN_DEFINITION(DirectPosePlugin);
 DZ_PLUGIN_AUTHOR("DAZ Quick");
-DZ_PLUGIN_VERSION(2,10,0,0);
-DZ_PLUGIN_DESCRIPTION(QStringLiteral("Pose figures, fingers and eyes, toggle wardrobe items, indent skin and clothing, snap to surfaces, simulate with dForce, navigate the camera and render PNGs with NVIDIA Iray."));
+DZ_PLUGIN_VERSION(2,11,0,0);
+DZ_PLUGIN_DESCRIPTION(QStringLiteral("Pose figures, save and load poses, adjust fingers and eyes, toggle wardrobe items, indent skin and clothing, snap to surfaces, simulate with dForce, navigate the camera and render PNGs with NVIDIA Iray."));

@@ -24,11 +24,12 @@ Windows의 PowerShell 7에서 `V:\tools\daz-quick`을 작업 폴더로 사용한
 | 작업 | 원본 또는 진입점 |
 | --- | --- |
 | DAZ 시작·종료, 모델 연결, 카메라, 레이아웃 | [native/plugin.cpp](../native/plugin.cpp)의 `TashaPlugin` |
-| 관절 매핑, 프리셋, 파일, 실행 취소 | 같은 파일의 `Rig`, `presets`, `run`과 [포즈 규격](pose.md) |
+| 타샤 패널의 관절 매핑, 프리셋, 파일, 실행 취소 | 같은 파일의 `Rig`, `presets`, `run`과 [포즈 규격](pose.md#저장-순서) |
 | 마우스 입력과 되돌리기 | [direct.cpp](../native/direct.cpp), [direct.def](../native/direct.def) |
 | 뷰포트 클릭 판정, 카메라 회전·이동·확대 | [direct_camera.h](../native/direct_camera.h), [direct.cpp](../native/direct.cpp) |
 | 스튜디오 막대와 입력 | [direct_studio_bar.h](../native/direct_studio_bar.h), [direct.cpp](../native/direct.cpp) |
-| 손가락·시선·물리·의상 막대와 입력 | [direct_detail_bar.h](../native/direct_detail_bar.h), [direct.cpp](../native/direct.cpp) |
+| 손가락·시선·물리·의상·포즈 막대와 입력 | [direct_detail_bar.h](../native/direct_detail_bar.h), [direct.cpp](../native/direct.cpp) |
+| 직접 포즈 파일, 뼈 이름 대조와 실행 취소 | [direct_poses.h](../native/direct_poses.h), [직접 포즈 파일 규격](pose.md#직접-포즈-파일) |
 | 의상 골격과 재질 면 구분, 인물별 표시와 실행 취소 | [direct_wardrobe.h](../native/direct_wardrobe.h) |
 | 드래그 중 소품 윗면 탐색과 접촉 보정 | [direct_surfaces.h](../native/direct_surfaces.h), [direct_snap.h](../native/direct_snap.h) |
 | 신체 눌림 대상, 월드 좌표 변형과 침투 깊이 | [direct_indent.h](../native/direct_indent.h), [direct_pressure.h](../native/direct_pressure.h), [direct_skin.h](../native/direct_skin.h) |
@@ -140,12 +141,21 @@ Start-Process -FilePath (Join-Path $homeDir 'DAZStudio.exe') -WorkingDirectory $
 | 선택 변경 | 다른 인물을 추가하고 각 인물을 선택한다. | 이름과 표시점이 선택을 따라 이동한다. 여러 인물의 선택을 모두 해제하면 표시점이 사라진다. |
 | 클릭과 드래그 | 표시점을 피해 인물과 배경을 왼쪽 클릭 → 배경과 손목을 각각 오른쪽 클릭 → 배경에서 오른쪽 버튼으로 끌기 | 선택과 해제가 작동한다. 배경에서는 DAZ 메뉴가, 손목에서는 관절 메뉴가 열린다. 끌면 메뉴 없이 화면이 이동한다. |
 | 카메라와 실행 취소 | 원근 보기와 장면 카메라에서 각각 손목을 옮긴 뒤 빈 곳에서 왼쪽·오른쪽·가운데 버튼으로 차례로 끌기 → 휠 → `Ctrl+Z` | 회전할 때 초점이 유지되고 화면을 옮길 때 카메라 방향이 유지된다. 휠은 한 번만 적용된다. 실행 취소 한 번으로 구도는 유지한 채 원래 자세로 돌아간다. |
-| 자세와 저장 | 인사 → 머리 좌우 회전 37° → 저장 → 중립 → 되돌리기 | 37° 인사로 돌아온다. `test\native-poses\`에 시점별 파일과 `latest.pose`가 생긴다. |
-| 불러오기 | 시선 → 불러오기 | [예시 값](pose.md)과 일치한다. 일반 `poses\`는 바뀌지 않는다. |
+| 직접 포즈 | [포즈 저장과 불러오기 검증](#직접-포즈-저장과-불러오기-검증) | `test\native-poses\direct\`의 JSON만 바뀐다. 불러오기 한 건을 한 번에 되돌린다. |
+| 타샤 패널 저장 | 인사 → 머리 좌우 회전 37° → 저장 → 중립 → 되돌리기 | 37° 인사로 돌아온다. `test\native-poses\`에 시점별 파일과 `latest.pose`가 생긴다. |
+| 타샤 패널 불러오기 | 시선 → 불러오기 | [예시 값](pose.md#저장-순서)과 일치한다. 일반 `poses\`는 바뀌지 않는다. |
 | 카메라와 화면 | 얼굴 보기 → 전신 보기 → DAZ 패널 두 번 | 구도와 도구 표시가 바뀌고 포즈가 유지된다. |
 | 종료 처리 | 간편 화면에서 패널만 닫기 | 일반 레이아웃이 돌아오고 DAZ 창과 장면이 남는다. |
 
-영향을 받는 행만 확인한다. 저장 검사는 실험 폴더의 최근 파일을 갱신한다. 재사용할 값은 미리 보관한다. 기록에는 검사한 DLL의 해시, 인스턴스, 조작 결과와 미확인 범위를 남긴다.
+영향을 받는 행만 확인한다. 타샤 패널의 저장 검사는 실험 폴더의 최근 파일을 갱신한다. 재사용할 값은 미리 보관한다. 기록에는 검사한 DLL의 해시, 인스턴스, 조작 결과와 미확인 범위를 남긴다.
+
+### 직접 포즈 저장과 불러오기 검증
+
+1. 일반 `poses\`와 실험 폴더의 기존 파일 목록, 수정 시각과 SHA-256을 기록한다. `pwsh -NoProfile -File .\native\build.ps1 -Direct`로 빌드한다. [설치 교체](#install) 후 [백그라운드 조작 절차](#복잡한-자세-검증)로 실험 창을 하나만 열고 실제 DLL 경로와 버전을 확인한다.
+2. 뷰포트에서 타샤의 인물 전체, 골반, 팔다리, 손가락과 시선을 바꾼다. **포즈**를 접은 채 저장한 뒤 자세를 바꿔 한 번 더 저장한다. 두 파일의 `root`와 `bones`를 저장 직전의 `getRawValue()`와 대조한다. 최신순과 앱 재실행 후 목록을 확인한다.
+3. 두 줄을 번갈아 눌러 인물 노드와 모든 뼈의 로컬 입력값, 평가값과 월드 변환을 대조한다. DAZ 이동 단위인 cm에 10을 곱한다. 위치 오차는 0.001mm 미만, 회전 오차는 0.001° 미만이어야 한다. 크기는 불러오기 직전 값과 비교한다. Genesis 9에서는 본체의 눈에 적용되는 보정과 별도 눈 골격의 월드 회전까지 확인한다.
+4. **신체 눌림**을 켜고 손이 몸에 닿은 자세와 떨어진 자세를 오간다. 불러오기와 `Ctrl+Z`·`Ctrl+Y` 후 [눌림 검증](#신체-눌림-검증) 절차로 정점 좌표를 대조한다. **직접 포즈 불러오기** 한 건으로 전체 자세가 돌아와야 한다. 다른 골격에 적용할 때는 잠긴 축, 일치하지 않는 뼈와 인물 노드가 그대로인지 확인한다.
+5. 짧은 창에서 각 제목을 펼치고 목록을 넘긴다. 다시 실행할 항목이 있는 상태에서 저장, **삭제** 후 `Esc`, **삭제 → 확인**을 차례로 검사한다. 이번 검사에서 만든 파일만 삭제한다. 다시 실행 기록과 기존 파일을 대조하고 장면을 비운 뒤 실험 창을 정상 종료한다.
 
 ### 표면 접촉과 dForce 검증
 
