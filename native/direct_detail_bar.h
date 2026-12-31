@@ -1,5 +1,6 @@
 #pragma once
 #include "direct_overlay.h"
+#include "direct_expression.h"
 #include "direct_fingers.h"
 #include "direct_poses.h"
 #include "direct_wardrobe.h"
@@ -9,6 +10,7 @@ namespace direct {
 enum class DetailAction {
     None, Surface, Hand, Left, Right, Thumb, Index, Middle, Ring, Pinky,
     Curl, Spread, Fine, Mirror, Reset, Eyes, Camera, Forward, Pad,
+    Face, ResetFace, Smile, Jaw, Blink, Brows,
     Wardrobe, All, Previous, Next, Piece0, Piece1, Piece2, Piece3, Piece4, Piece5,
     Poses, Save, PrevPose, NextPose, Load0, Load1, Load2, Load3, Load4, Load5,
     Delete0, Delete1, Delete2, Delete3, Delete4, Delete5,
@@ -18,7 +20,7 @@ enum class DetailAction {
 struct DetailHud {
     using A=DetailAction;
     A hot=A::None,pressed=A::None;
-    bool handOpen=false,eyesOpen=false,physicsOpen=false,wardrobeOpen=false,posesOpen=false;
+    bool handOpen=false,eyesOpen=false,faceOpen=false,physicsOpen=false,wardrobeOpen=false,posesOpen=false;
     wardrobe::Items clothes;
     QVector<poses::Entry> saved;
     QString deleting;
@@ -30,10 +32,14 @@ struct DetailHud {
     std::array<bool,2> hands{};
     std::array<bool,5> digits{};
     std::array<FingerValue,3> sliders{};
+    Expressions::Values face{};
     bool gaze=false,mirror=false;
     QPointF point;
 
-    static bool continuous(A a) { return (a>=A::Curl && a<=A::Fine) || a==A::Pad; }
+    static bool expression(A a) { return a>=A::Smile && a<=A::Brows; }
+    static int part(A a) { return int(a)-int(A::Smile); }
+    static bool slider(A a) { return (a>=A::Curl && a<=A::Fine) || expression(a); }
+    static bool continuous(A a) { return slider(a) || a==A::Pad; }
     static bool piece(A a) { return a>=A::Piece0 && a<=A::Piece5; }
     static bool load(A a) { return a>=A::Load0 && a<=A::Load5; }
     static bool erase(A a) { return a>=A::Delete0 && a<=A::Delete5; }
@@ -45,7 +51,7 @@ struct DetailHud {
             return entry.label+QDateTime::fromString(entry.timestamp,Qt::ISODateWithMs).toString(".zzz");
         return entry.label;
     }
-    static constexpr std::array sections={A::Hand,A::Eyes,A::Physics,A::Wardrobe,A::Poses};
+    static constexpr std::array sections={A::Hand,A::Eyes,A::Face,A::Physics,A::Wardrobe,A::Poses};
     bool present(A a,bool actor) const {
         return a==A::Physics || (actor && (a!=A::Wardrobe || !clothes.isEmpty()));
     }
@@ -55,6 +61,7 @@ struct DetailHud {
     int bodyHeight(A a) const {
         if (a==A::Hand && handOpen) return 154;
         if (a==A::Eyes && eyesOpen) return 104;
+        if (a==A::Face && faceOpen) return 4+26*Expressions::Count;
         if (a==A::Physics && physicsOpen) return 60;
         if (a==A::Wardrobe && wardrobeOpen && !clothes.isEmpty()) return 30;
         if (a==A::Poses && posesOpen) return 30;
@@ -69,6 +76,9 @@ struct DetailHud {
         if (a==A::Left || a==A::Right) return hands[int(a)-int(A::Left)];
         if (a>=A::Thumb && a<=A::Pinky) return digits[int(a)-int(A::Thumb)];
         if (a>=A::Curl && a<=A::Fine) return sliders[int(a)-int(A::Curl)].enabled();
+        if (expression(a)) return face[part(a)].has_value();
+        if (a==A::ResetFace)
+            return std::any_of(face.begin(),face.end(),[](const auto &v){return v.has_value();});
         if (a==A::Mirror) return mirror;
         if (a==A::Camera || a==A::Forward || a==A::Pad) return gaze;
         if (a==A::Reset) return hands[side];
@@ -94,11 +104,11 @@ class DetailBar {
         int first() const { return page*rows; }
     };
     Page garments,snapshots;
-    QRectF hand,eyes,physics,wardrobe,poses;
+    QRectF hand,eyes,face,physics,wardrobe,poses;
     std::array<QRectF,int(A::Count)> items{};
     QRectF &area(A a) { return items[int(a)]; }
     QRectF area(A a) const { return items[int(a)]; }
-    QRectF track(A a) const { return area(a).adjusted(48,0,-44,0); }
+    QRectF track(A a) const { return area(a).adjusted(DetailHud::expression(a)?66:48,0,-44,0); }
     QRectF field() const { return area(A::Pad).adjusted(12,9,-12,-9); }
 public:
     DetailBar(QSize size,QRectF studio,const DetailHud &d,bool actor) {
@@ -125,7 +135,7 @@ public:
             show(d.preferred);
             room-=need;
         }
-        for (auto a:{A::Poses,A::Physics,A::Wardrobe,A::Hand,A::Eyes}) show(a);
+        for (auto a:{A::Poses,A::Physics,A::Wardrobe,A::Face,A::Hand,A::Eyes}) show(a);
         if (priority) room+=need;
         const bool stacked=visible[int(A::Physics)] && w<244 && room>=30+std::max(60,need);
         if (stacked) room-=30;
@@ -163,6 +173,14 @@ public:
             area(A::Forward)={x+w-53,y+(h-26)/2,47,26};
             if (eyesExpanded()) area(A::Pad)={x+6,y+h+3,w-12,95};
             y=eyes.bottom()+gap;
+        }
+        if (visible[int(A::Face)]) {
+            face={x,y,w,h+body[int(A::Face)]};
+            area(A::Face)={x,y,w-70,h};
+            area(A::ResetFace)={x+w-70,y+(h-26)/2,64,26};
+            if (faceExpanded()) for (int i=0;i<Expressions::Count;++i)
+                area(A(int(A::Smile)+i))={x+6,y+h+2+26*i,w-12,26};
+            y=face.bottom()+gap;
         }
         // Simulate is scene-wide. Keep it accessible with a prop selected.
         if (visible[int(A::Physics)]) {
@@ -210,6 +228,7 @@ public:
     }
     bool handExpanded() const { return hand.height()>32; }
     bool eyesExpanded() const { return eyes.height()>32; }
+    bool faceExpanded() const { return face.height()>32; }
     bool physicsExpanded() const { return !area(A::Simulate).isEmpty(); }
     bool wardrobeExpanded() const { return garments.rows>0; }
     bool posesExpanded() const { return snapshots.rows>0; }
@@ -220,13 +239,13 @@ public:
     int turnPage(bool next) const { return garments.turn(next); }
     int turnPoses(bool next) const { return snapshots.turn(next); }
     A hit(QPointF pt) const {
-        if (!hand.contains(pt) && !eyes.contains(pt) && !physics.contains(pt)
+        if (!hand.contains(pt) && !eyes.contains(pt) && !face.contains(pt) && !physics.contains(pt)
             && !wardrobe.contains(pt) && !poses.contains(pt))
             return A::None;
         for (int i=int(A::Hand);i<int(A::Count);++i) {
             const auto a=A(i);
             if (!items[i].contains(pt)) continue;
-            if (a>=A::Curl && a<=A::Fine && !track(a).adjusted(-6,0,6,0).contains(pt))
+            if (DetailHud::slider(a) && !track(a).adjusted(-6,0,6,0).contains(pt))
                 return A::Surface;
             return a;
         }
@@ -242,7 +261,8 @@ public:
         return {std::clamp((pt.x()-bar.left())/bar.width(),0.,1.),0};
     }
     void paint(QPainter &p,const DetailHud &d) const {
-        if (hand.isEmpty() && eyes.isEmpty() && physics.isEmpty() && wardrobe.isEmpty() && poses.isEmpty()) return;
+        if (hand.isEmpty() && eyes.isEmpty() && face.isEmpty() && physics.isEmpty()
+            && wardrobe.isEmpty() && poses.isEmpty()) return;
         using namespace detail;
         p.save();
         p.setRenderHints(QPainter::Antialiasing|QPainter::TextAntialiasing);
@@ -349,6 +369,45 @@ public:
                 label(p,physics.adjusted(10,physics.height()-27,-8,-4),d.simulation,d.busy?leftSide():muted());
             }
         }
+        auto slider=[&](A a,const QString &title,float zero,float value,const QString &reading,QColor accent) {
+            const auto r=area(a),line=track(a);
+            const bool enabled=d.enabled(a),active=enabled && (d.pressed==a || d.hot==a);
+            if (!enabled) p.setOpacity(.42);
+            label(p,r.adjusted(4,0,0,0),title,active?text():muted());
+            const qreal y=line.center().y();
+            p.setPen(QPen(border(),3,Qt::SolidLine,Qt::RoundCap));
+            p.drawLine(QPointF(line.left(),y),QPointF(line.right(),y));
+            if (enabled) {
+                const qreal x0=line.left()+line.width()*zero,x=line.left()+line.width()*value;
+                p.setPen(QPen(muted(),1));
+                p.drawLine(QPointF(x0,y-4),QPointF(x0,y+4));
+                p.setPen(QPen(accent,3,Qt::SolidLine,Qt::RoundCap));
+                p.drawLine(QPointF(x0,y),QPointF(x,y));
+                p.setPen(Qt::NoPen);
+                p.setBrush(active?text():accent);
+                const qreal knob=active?5:4;
+                p.drawEllipse(QPointF(x,y),knob,knob);
+            }
+            p.setFont(font());
+            p.setPen(text());
+            p.drawText(r.adjusted(0,0,-3,0),Qt::AlignRight|Qt::AlignVCenter,
+                       enabled?reading:QStringLiteral("—"));
+            p.setOpacity(1);
+        };
+        if (!face.isEmpty()) {
+            box(p,face);
+            header(A::Face,QStringLiteral("표정"),faceExpanded());
+            button(A::ResetFace,QStringLiteral("초기화"),false,true);
+            if (faceExpanded()) {
+                const QString titles[]={QStringLiteral("미소"),QStringLiteral("입 벌림"),
+                                        QStringLiteral("눈 감기"),QStringLiteral("눈썹 올림")};
+                for (int i=0;i<Expressions::Count;++i) {
+                    const float value=d.face[i].value_or(0);
+                    slider(A(int(A::Smile)+i),titles[i],0,value,
+                           QString::number(qRound(100*value))+QStringLiteral("%"),leftSide());
+                }
+            }
+        }
         if (!hand.isEmpty()) {
             box(p,hand);
             header(A::Hand,QStringLiteral("손가락"),handExpanded());
@@ -365,32 +424,9 @@ public:
                                     d.digit?QStringLiteral("끝마디"):QStringLiteral("맞섬")};
             for (int i=0;i<3;++i) {
                 const auto a=A(int(A::Curl)+i);
-                const auto r=area(a),line=track(a);
                 const auto &v=d.sliders[i];
-                const bool active=d.pressed==a || d.hot==a;
-                if (!v.enabled()) p.setOpacity(.42);
-                label(p,r.adjusted(4,0,0,0),titles[i],active?text():muted());
-                const qreal y=line.center().y();
-                auto at=[&](float value){return line.left()+line.width()*v.unit(value);};
-                p.setPen(QPen(border(),3,Qt::SolidLine,Qt::RoundCap));
-                p.drawLine(line.left(),y,line.right(),y);
-                if (v.enabled()) {
-                    const qreal x0=at(0),x=at(v.value);
-                    p.setPen(QPen(muted(),1));
-                    p.drawLine(QPointF(x0,y-4),QPointF(x0,y+4));
-                    p.setPen(QPen(ink,3,Qt::SolidLine,Qt::RoundCap));
-                    p.drawLine(QPointF(x0,y),QPointF(x,y));
-                    p.setPen(Qt::NoPen);
-                    p.setBrush(active?text():ink);
-                    const qreal knob=active?5:4;
-                    p.drawEllipse(QPointF(x,y),knob,knob);
-                }
-                p.setFont(font());
-                p.setPen(text());
-                p.drawText(r.adjusted(0,0,-3,0),Qt::AlignRight|Qt::AlignVCenter,
-                    v.enabled()?QString::number(qRound(v.value))+(i?QStringLiteral("°"):QStringLiteral("%"))
-                               :QStringLiteral("—"));
-                p.setOpacity(1);
+                slider(a,titles[i],v.unit(0),v.unit(v.value),
+                       QString::number(qRound(v.value))+(i?QStringLiteral("°"):QStringLiteral("%")),ink);
             }
             button(A::Mirror,QStringLiteral("반대 손에 복사"),false,true);
             button(A::Reset,QStringLiteral("손 초기화"),false,true);

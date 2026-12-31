@@ -97,6 +97,7 @@ class Controls : public QObject {
     EndTurn endTurn;
     HandShape shape;
     std::array<Hand,2> hands;
+    Expressions expressions;
     using D=DetailAction;
     QQuaternion orientation;
     QHash<DzSkeleton*,unsigned> actorPins;
@@ -133,7 +134,8 @@ class Controls : public QObject {
         if (view && QWidget::mouseGrabber() == view) view->releaseMouse();
         if (undo) {
             auto held = std::move(undo);
-            if (keep) held->accept(edit==D::Pad?QStringLiteral("시선 방향"):
+            if (keep) held->accept(DetailHud::expression(edit)?QStringLiteral("표정 조절"):
+                                   edit==D::Pad?QStringLiteral("시선 방향"):
                                    edit!=D::None?QStringLiteral("손가락 조작"):QStringLiteral("직접 관절 조작"));
             else held->cancel();
             indentation.request();
@@ -242,6 +244,8 @@ class Controls : public QObject {
         if (!rig.actor || layer->hud.actor.isEmpty()) return;
         if (drag<0 && !detailDrag() && (!wardrobeCheck.isValid() || wardrobeCheck.elapsed()>=500
             || wardrobeUndo!=dzUndoStack->getCurrentIndex())) {
+            // Morphs can be added or removed without changing the selection.
+            expressions.bind(rig);
             auto next=wardrobe.items(rig.actor);
             if (d.clothes!=next) {
                 if (d.pressed==D::All || DetailHud::piece(d.pressed)) d.pressed=D::None;
@@ -290,6 +294,7 @@ class Controls : public QObject {
         }
         const Gaze eyes(rig);
         set(d.gaze,eyes.available());
+        set(d.face,expressions.values());
         if (d.eyesOpen) {
             const auto next=eyes.pad();
             if (QLineF(d.point,next).length()>.0005) set(d.point,next);
@@ -516,10 +521,11 @@ class Controls : public QObject {
         auto &d=layer->details;
         if (!canEditDetails(a) || !d.enabled(a)) return;
         const auto bar=layer->detailBar();
-        if (a==D::Hand || a==D::Eyes || a==D::Physics || a==D::Wardrobe || a==D::Poses) {
+        if (std::find(d.sections.begin(),d.sections.end(),a)!=d.sections.end()) {
             d.preferred=a;
             if (a==D::Hand) d.handOpen=!bar.handExpanded();
             if (a==D::Eyes) d.eyesOpen=!bar.eyesExpanded();
+            if (a==D::Face) d.faceOpen=!bar.faceExpanded();
             if (a==D::Wardrobe) d.wardrobeOpen=!bar.wardrobeExpanded();
             if (a==D::Poses) {
                 d.posesOpen=!bar.posesExpanded();
@@ -535,6 +541,7 @@ class Controls : public QObject {
             const auto next=layer->detailBar();
             if ((a==D::Hand && d.handOpen && !next.handExpanded())
                 || (a==D::Eyes && d.eyesOpen && !next.eyesExpanded())
+                || (a==D::Face && d.faceOpen && !next.faceExpanded())
                 || (a==D::Wardrobe && d.wardrobeOpen && !next.wardrobeExpanded())
                 || (a==D::Poses && d.posesOpen && !next.posesExpanded())
                 || (a==D::Physics && d.physicsOpen && !next.physicsExpanded()))
@@ -571,6 +578,21 @@ class Controls : public QObject {
             // Leave the mouse event before DAZ enters its modal progress loop.
             QTimer::singleShot(0,this,[this,a]{ simulate(a==D::Clear); });
             return;
+        } else if (a==D::ResetFace) {
+            QScopedValueRollback<bool> guard(changing,true);
+            expressions.bind(rig);
+            DzUndoStackHold action;
+            if (!dzUndoStack->canPushItems()) {
+                action.cancel();
+                tell(QStringLiteral("실행 취소 기록 확인"));
+            } else if (expressions.reset()) {
+                action.accept(QStringLiteral("표정 초기화"));
+                updateDeformation();
+                tell(QStringLiteral("표정 초기화 완료"));
+            } else {
+                action.cancel();
+                tell(QStringLiteral("초기화할 표정 없음"));
+            }
         } else if (a==D::Left || a==D::Right) {
             d.side=int(a)-int(D::Left);
             d.preferred=D::Hand;
@@ -612,11 +634,18 @@ class Controls : public QObject {
         const auto value=layer->detailBar().input(a,local);
         QScopedValueRollback<bool> guard(changing,true);
         if (!undo) {
+            if (DetailHud::expression(a)) expressions.bind(rig);
             indentation.suspend();
             undo=std::make_unique<DzUndoStackHold>();
+            if (!dzUndoStack->canPushItems()) {
+                finish(false);
+                tell(QStringLiteral("실행 취소 기록 확인"));
+                return;
+            }
         }
         bool limited=false;
-        const bool ok=a==D::Pad?Gaze(rig).manual(value,limited):
+        const bool ok=DetailHud::expression(a)?expressions.apply(DetailHud::part(a),value.x()):
+            a==D::Pad?Gaze(rig).manual(value,limited):
             FingerPose(hands[d.side],d.digit).apply(FingerEdit(int(a)-int(D::Curl)),float(value.x()),limited);
         if (!ok) { finish(false); return; }
         layer->hud.limited=limited;
@@ -1171,5 +1200,5 @@ public:
 using DirectPosePlugin = direct::Plugin;
 DZ_CUSTOM_PLUGIN_DEFINITION(DirectPosePlugin);
 DZ_PLUGIN_AUTHOR("DAZ Quick");
-DZ_PLUGIN_VERSION(2,11,0,0);
-DZ_PLUGIN_DESCRIPTION(QStringLiteral("Pose figures, save and load poses, adjust fingers and eyes, toggle wardrobe items, indent skin and clothing, snap to surfaces, simulate with dForce, navigate the camera and render PNGs with NVIDIA Iray."));
+DZ_PLUGIN_VERSION(2,12,0,0);
+DZ_PLUGIN_DESCRIPTION(QStringLiteral("Pose figures, save and load poses, adjust fingers, gaze and facial expressions, toggle wardrobe items, indent skin and clothing, snap to surfaces, simulate with dForce, navigate the camera and render PNGs with NVIDIA Iray."));
